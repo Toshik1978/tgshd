@@ -63,7 +63,7 @@ repos:
 
 # Stock file guards: oversized files, leftover conflict markers, YAML that
 # does not parse. Not the whitespace fixers: they rewrite patches, fixtures
-# and generated files (piloted on linux-config, 2026-11-18).
+# and generated files (piloted on another project, 2026-11-18).
 - repo: https://github.com/pre-commit/pre-commit-hooks
   rev: v6.0.0
   hooks:
@@ -83,8 +83,8 @@ repos:
       files: ^\.github/workflows/.*\.ya?ml$
       stages: [pre-commit]
 
-    # hadolint comes from mise (dotfiles scripts/mise.sh; linux-config
-    # bootstrap/mise/config.toml on the server).
+    # hadolint comes from mise (installed through the server bootstrap
+    # on the server, not by pre-commit).
     - id: hadolint
       name: hadolint
       entry: hadolint
