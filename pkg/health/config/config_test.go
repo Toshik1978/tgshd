@@ -1384,3 +1384,186 @@ func TestExampleConfigDocumentsMemory(t *testing.T) {
 		t.Errorf("example memory values differ from the defaults:\n got %+v\nwant %+v", m, want)
 	}
 }
+
+func TestValueBlock(t *testing.T) {
+	const httpOK = `name: a, url: "https://a.example.org/"`
+
+	cfg := mustParse(t, "http: [{"+httpOK+", value: "+
+		"{path: .state, format: \"{} C\", decimals: 1, above: 75, below: 10}}]\n"+
+		"command: [{name: c, run: [/bin/true], value: "+
+		"{capture: '^x: (.+) (.+)$', format: \"{1}/{2}\", above: 1, non_numeric: problem}}]")
+
+	hv := cfg.HTTP[0].Value
+	if hv == nil || hv.Path != ".state" || hv.Format != "{} C" || hv.Decimals == nil || *hv.Decimals != 1 ||
+		hv.Above == nil || *hv.Above != 75 || hv.Below == nil || *hv.Below != 10 || hv.NonNumeric != config.NonNumericIgnore {
+		t.Errorf("http value = %+v", hv)
+	}
+
+	cv := cfg.Command[0].Value
+	if cv == nil || cv.Capture == "" || cv.Below != nil || cv.NonNumeric != config.NonNumericProblem {
+		t.Errorf("command value = %+v", cv)
+	}
+
+	if cfg := mustParse(t, "http: [{"+httpOK+", value: {path: .a}}]"); cfg.HTTP[0].Value.NonNumeric != "" {
+		t.Errorf("non_numeric without a limit = %q, want it left unset", cfg.HTTP[0].Value.NonNumeric)
+	}
+
+	if cfg := mustParse(t, "http: [{"+httpOK+"}]"); cfg.HTTP[0].Value != nil {
+		t.Errorf("absent value = %+v, want nil", cfg.HTTP[0].Value)
+	}
+}
+
+func TestValueErrors(t *testing.T) {
+	const httpOK = `name: a, url: "https://a.example.org/"`
+
+	http := func(v string) string { return "http: [{" + httpOK + ", value: {" + v + "}}]" }
+	cmd := func(v string) string { return "command: [{name: c, run: [/bin/true], value: {" + v + "}}]" }
+
+	tests := []struct {
+		name   string
+		doc    string
+		entry  string
+		reason string
+	}{
+		{"neither", http("format: '{}'"), "http/a", "exactly one of path or capture"},
+		{"both", http("path: .a, capture: '(x)'"), "http/a", "exactly one of path or capture"},
+		{"command path", cmd("path: .a"), "command/c", "value.path"},
+		{"bad capture", http("capture: '('"), "http/a", "value.capture"},
+		{"capture no group", http("capture: 'x'"), "http/a", "value.capture"},
+		{"bad path", http("path: 'a b'"), "http/a", "value.path"},
+		{"format no placeholder", http("path: .a, format: x"), "http/a", "value.format"},
+		{"format group on path", http("path: .a, format: '{1}'"), "http/a", "value.format"},
+		{"format group too high", cmd("capture: '(x)', format: '{2}'"), "command/c", "value.format"},
+		{"decimals high", http("path: .a, decimals: 7"), "http/a", "value.decimals"},
+		{"decimals negative", http("path: .a, decimals: -1"), "http/a", "value.decimals"},
+		{"below not under above", http("path: .a, above: 5, below: 5"), "http/a", "value.below"},
+		{"above nan", http("path: .a, above: .nan"), "http/a", "value.above"},
+		{"above inf", http("path: .a, above: .inf"), "http/a", "value.above"},
+		{"below -inf", http("path: .a, below: -.inf"), "http/a", "value.below"},
+		{"below nan", http("path: .a, below: .nan"), "http/a", "value.below"},
+		{"non_numeric without limit", http("path: .a, non_numeric: problem"), "http/a", "value.non_numeric"},
+		{"non_numeric bad", http("path: .a, above: 1, non_numeric: x"), "http/a", "value.non_numeric"},
+		{"unknown key", http("path: .a, extra: 1"), "http/a", "extra"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, errs := config.Parse([]byte(tc.doc), "health.yaml")
+			if len(errs) != 1 {
+				t.Fatalf("errors = %+v, want exactly one", errs)
+			}
+
+			if e := errs[0]; !strings.Contains(e.Entry, tc.entry) || !strings.Contains(e.Reason, tc.reason) {
+				t.Errorf("error = %+v, want entry %q reason containing %q", e, tc.entry, tc.reason)
+			}
+		})
+	}
+}
+
+func TestSecretEnvs(t *testing.T) {
+	const okURL = "https://example.com/x"
+
+	tests := []struct {
+		name string
+		doc  string
+		want []string
+	}{
+		{"empty config", "", nil},
+		{
+			"http headers legacy and list, deduplicated, sorted",
+			"http: [{name: a, url: " + okURL + ", header: {name: X, value_env: Z_TOKEN}}," +
+				" {name: b, url: " + okURL + ", headers: [{name: X, value_env: A_TOKEN}, {name: Y, value_env: Z_TOKEN}]}]",
+			[]string{"A_TOKEN", "Z_TOKEN"},
+		},
+		{
+			"freshness header and modem phone",
+			"freshness: [{name: f, url: " + okURL + ", max_age: 1h, header: {name: X, value_env: F_TOKEN}}]\n" +
+				"modem_probe: {phone_env: MODEM_PHONE}",
+			[]string{"F_TOKEN", "MODEM_PHONE"},
+		},
+		{
+			"no env references",
+			"http: [{name: a, url: " + okURL + "}]",
+			nil,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := mustParse(t, tt.doc).SecretEnvs()
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("SecretEnvs() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestValueDetailConfig(t *testing.T) {
+	t.Parallel()
+
+	d, a, b := 2, 75.0, 10.0
+	v := config.Value{
+		Capture: "(x)", Format: "{1}", Decimals: &d, Above: &a, Below: &b,
+		NonNumeric: config.NonNumericProblem,
+	}
+
+	got := v.DetailConfig()
+	if got.Capture != "(x)" || got.Path != "" || got.Format != "{1}" || got.Decimals != &d ||
+		got.Above != &a || got.Below != &b || got.NonNumeric != "problem" {
+		t.Errorf("DetailConfig = %+v", got)
+	}
+
+	if got := (config.Value{Path: ".a"}).DetailConfig(); got.Path != ".a" || got.NonNumeric != "" {
+		t.Errorf("DetailConfig = %+v", got)
+	}
+}
+
+// TestResolveAfter: resolve_after is accepted on a Common-embedding check and
+// on memory, defaults to 0 and rejects a negative value.
+func TestResolveAfter(t *testing.T) {
+	get := map[string]func(*config.Config) time.Duration{
+		"ups":    func(c *config.Config) time.Duration { return c.UPS.ResolveAfter.Duration() },
+		"memory": func(c *config.Config) time.Duration { return c.Memory.ResolveAfter.Duration() },
+	}
+
+	for name, f := range get {
+		if got := f(mustParse(t, name+":\n")); got != 0 {
+			t.Errorf("%s default resolve_after = %v, want 0", name, got)
+		}
+		if got := f(mustParse(t, name+": {resolve_after: 10m}\n")); got != 10*time.Minute {
+			t.Errorf("%s resolve_after = %v, want 10m", name, got)
+		}
+		if got := f(mustParse(t, name+": {resolve_after: 0}\n")); got != 0 {
+			t.Errorf("%s explicit zero resolve_after = %v, want 0", name, got)
+		}
+
+		cfg, errs := config.Parse([]byte(name+": {resolve_after: -1m}\n"), "health.yaml")
+		if len(errs) != 1 || errs[0].Entry != name || !strings.Contains(errs[0].Reason, "resolve_after") {
+			t.Errorf("%s negative resolve_after must be one error naming the key: %+v", name, errs)
+		}
+		if cfg != nil && (name == "memory" && cfg.Memory != nil || name == "ups" && cfg.UPS != nil) {
+			t.Errorf("%s negative resolve_after: section must be skipped", name)
+		}
+	}
+}
+
+// TestModemProbeResolveAfter: modem_probe accepts resolve_after like every
+// other check, defaults to 0 and rejects a negative value.
+func TestModemProbeResolveAfter(t *testing.T) {
+	def := mustParse(t, "modem_probe: {phone_env: X}\n")
+	if got := def.ModemProbe.ResolveAfter.Duration(); got != 0 {
+		t.Errorf("default resolve_after = %v, want 0", got)
+	}
+	set := mustParse(t, "modem_probe: {phone_env: X, resolve_after: 15m}\n")
+	if got := set.ModemProbe.ResolveAfter.Duration(); got != 15*time.Minute {
+		t.Errorf("resolve_after = %v, want 15m", got)
+	}
+
+	cfg, errs := config.Parse([]byte("modem_probe: {phone_env: X, resolve_after: -1m}\n"), "health.yaml")
+	if len(errs) != 1 || errs[0].Entry != "modem_probe" || !strings.Contains(errs[0].Reason, "resolve_after") {
+		t.Errorf("negative resolve_after must be one error naming the key: %+v", errs)
+	}
+	if cfg != nil && cfg.ModemProbe != nil {
+		t.Error("negative resolve_after: section must be skipped")
+	}
+}

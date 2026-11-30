@@ -171,6 +171,7 @@ func healthProviders() fx.Option {
 func healthCheckProviders() fx.Option {
 	return fx.Provide(
 		sysfs.NewDefault,
+		newMasker,
 		newOpenState,
 		fx.Annotate(networkChecks, fx.ResultTags(healthCheckGroup)),
 		fx.Annotate(upsChecks, fx.ResultTags(healthCheckGroup)),

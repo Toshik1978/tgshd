@@ -20,6 +20,8 @@ import (
 	"time"
 
 	"go.yaml.in/yaml/v3"
+
+	"github.com/Toshik1978/tgshd/pkg/health/detail"
 )
 
 // MinInterval is the scheduler tick; no check may run more often.
@@ -70,6 +72,18 @@ type AuthRefusal string
 const (
 	AuthRefusalDown         AuthRefusal = "down"
 	AuthRefusalCheckerError AuthRefusal = "checker_error"
+)
+
+// NonNumeric selects what a non-number (or missing) value means when a limit
+// is set. It is the YAML form of detail.NonNumericPolicy, which owns the
+// values and applies the policy; Value.DetailConfig converts it.
+type NonNumeric string
+
+// Value non_numeric verdicts, the detail policies by name.
+const (
+	NonNumericIgnore     = NonNumeric(detail.NonNumericIgnore)
+	NonNumericProblem    = NonNumeric(detail.NonNumericProblem)
+	NonNumericUnreadable = NonNumeric(detail.NonNumericUnreadable)
 )
 
 // TimeoutVerdict selects the verdict for a command probe that timed out.
@@ -398,4 +412,34 @@ func keyLine(node *yaml.Node, key string) int {
 
 func oneLine(err error) string {
 	return strings.Join(strings.Fields(strings.ReplaceAll(err.Error(), "\n", "; ")), " ")
+}
+
+// SecretEnvs returns the sorted, deduplicated names of the environment
+// variables the configuration references through *_env keys: header value_env
+// of http and freshness entries and the modem probe phone_env.
+func (c *Config) SecretEnvs() []string {
+	var names []string
+	add := func(name string) {
+		if name != "" {
+			names = append(names, name)
+		}
+	}
+
+	for i := range c.HTTP {
+		for _, h := range c.HTTP[i].Headers {
+			add(h.ValueEnv)
+		}
+	}
+	for i := range c.Freshness {
+		for _, h := range c.Freshness[i].Headers {
+			add(h.ValueEnv)
+		}
+	}
+	if c.ModemProbe != nil {
+		add(c.ModemProbe.PhoneEnv)
+	}
+
+	slices.Sort(names)
+
+	return slices.Compact(names)
 }

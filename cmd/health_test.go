@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -29,6 +30,7 @@ import (
 	"github.com/Toshik1978/tgshd/pkg/health/check/memory"
 	"github.com/Toshik1978/tgshd/pkg/health/check/network"
 	hcfg "github.com/Toshik1978/tgshd/pkg/health/config"
+	"github.com/Toshik1978/tgshd/pkg/health/detail"
 	"github.com/Toshik1978/tgshd/pkg/health/memguard"
 	"github.com/Toshik1978/tgshd/pkg/health/notify"
 	"github.com/Toshik1978/tgshd/pkg/health/runner"
@@ -3054,4 +3056,203 @@ func TestMemorySourceContainers(t *testing.T) {
 // testOrigin is a command that arrived in topic 3 of the given chat.
 func testOrigin(chatID int64) route.Origin {
 	return route.Origin{ChatID: chatID, ThreadID: 3, SenderID: 100}
+}
+
+func TestSecretValues(t *testing.T) {
+	t.Parallel()
+
+	env := map[string]string{
+		"TELEGRAM_TOKEN": "fake-telegram-token-1",
+		"BOT_SMTP_PASS":  "fake-smtp-password-1",
+		"BOT_NUT_PASS":   "fake-nut-password-1",
+		"BOT_GAMMU_DSN":  "postgres://gammu:fake-db-password-1@db.example.org/gammu",
+		"API_KEY":        "fake-api-key-1",
+		"EMPTY_KEY":      "",
+	}
+	cfg := &hcfg.Config{HTTP: []hcfg.HTTP{{Headers: []hcfg.Header{
+		{ValueEnv: "API_KEY"}, {ValueEnv: "EMPTY_KEY"}, {ValueEnv: "UNSET_KEY"},
+	}}}}
+
+	got := secretValues(func(k string) string { return env[k] }, cfg)
+	want := []string{
+		"fake-telegram-token-1", "fake-smtp-password-1", "postgres://gammu:fake-db-password-1@db.example.org/gammu",
+		"fake-db-password-1", "fake-nut-password-1", "fake-api-key-1",
+	}
+	for _, w := range want {
+		if !slices.Contains(got, w) {
+			t.Errorf("secretValues missing %q: %v", w, got)
+		}
+	}
+	if slices.Contains(got, "") {
+		t.Errorf("secretValues kept an empty value: %v", got)
+	}
+}
+
+func TestSecretValuesHTTPURLSecrets(t *testing.T) {
+	t.Parallel()
+
+	cfg := &hcfg.Config{HTTP: []hcfg.HTTP{
+		{URL: "https://fake-user-1:fake-pass-1@example.org/x?token=fake-token-1&k=fake-key-1"},
+		{URL: "://bad url%zz"},
+	}}
+
+	got := secretValues(func(string) string { return "" }, cfg)
+	for _, w := range []string{"fake-pass-1", "fake-token-1", "fake-key-1"} {
+		if !slices.Contains(got, w) {
+			t.Errorf("secretValues missing %q: %v", w, got)
+		}
+	}
+	if slices.Contains(got, "fake-user-1") {
+		t.Errorf("secretValues must not hold the URL username: %v", got)
+	}
+
+	m := detail.NewMasker(got)
+	body := "echo https://fake-user-1:fake-pass-1@example.org/x?token=fake-token-1"
+	out := m.Mask(body)
+	for _, leak := range []string{"fake-pass-1", "fake-token-1"} {
+		if strings.Contains(out, leak) {
+			t.Errorf("masked text still has %q: %q", leak, out)
+		}
+	}
+	if !strings.Contains(out, "***") {
+		t.Errorf("masked text = %q, want ***", out)
+	}
+}
+
+func TestSecretValuesDSNForms(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name, dsn, want string
+	}{
+		{"url", "postgres://u:fake-pw-url-1@h/db", "fake-pw-url-1"},
+		{"keyvalue", "host=h user=u password=fake-pw-kv-1 dbname=d", "fake-pw-kv-1"},
+		{"quoted", "host=h password='fake pw quoted' dbname=d", "fake pw quoted"},
+		{"no password", "postgres://u@h/db", ""},
+		{"url query password", "postgres://u@h/db?sslmode=disable&password=fake-pw-query-1", "fake-pw-query-1"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			got := secretValues(func(k string) string {
+				if k == "BOT_GAMMU_DSN" {
+					return tt.dsn
+				}
+
+				return ""
+			}, nil)
+			want := []string{tt.dsn}
+			if tt.want != "" {
+				want = append(want, tt.want)
+			}
+			if !slices.Equal(got, want) {
+				t.Errorf("secretValues = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+// TestSecretEnvsFromTags: the daemon's secret variables come from the secret
+// tags on config, nested structs included, and every variable whose name
+// says it is a secret carries the tag.
+func TestSecretEnvsFromTags(t *testing.T) {
+	t.Parallel()
+
+	got := secretEnvs(reflect.TypeFor[config]())
+	want := []secretEnv{
+		{"TELEGRAM_TOKEN", secretToken},
+		{"BOT_NUT_PASS", secretPlain},
+		{"BOT_ZTE_PASS", secretPlain},
+		{"BOT_GAMMU_DSN", secretDSN},
+		{"BOT_SMTP_PASS", secretPlain},
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("secretEnvs = %v, want %v", got, want)
+	}
+
+	tagged := make(map[string]bool)
+	for _, e := range got {
+		tagged[e.name] = true
+	}
+	looksSecret := regexp.MustCompile(`PASS|TOKEN|SECRET|DSN|KEY`)
+	var walk func(reflect.Type)
+	walk = func(rt reflect.Type) {
+		for f := range rt.Fields() {
+			if f.Type.Kind() == reflect.Struct {
+				walk(f.Type)
+
+				continue
+			}
+			if name, _, _ := strings.Cut(f.Tag.Get("env"), ","); looksSecret.MatchString(name) && !tagged[name] {
+				t.Errorf("%s looks like a secret but has no secret tag", name)
+			}
+		}
+	}
+	walk(reflect.TypeFor[config]())
+}
+
+func TestSecretEnvsNestedAndOptions(t *testing.T) {
+	t.Parallel()
+
+	type inner struct {
+		Key string `env:"INNER_KEY,required" secret:"true"`
+	}
+	type outer struct {
+		Plain string `env:"PLAIN"`
+		Token string `env:"OUTER_TOKEN" secret:"token"`
+		In    inner
+	}
+
+	got := secretEnvs(reflect.TypeFor[outer]())
+	want := []secretEnv{{"OUTER_TOKEN", secretToken}, {"INNER_KEY", secretPlain}}
+	if !slices.Equal(got, want) {
+		t.Errorf("secretEnvs = %v, want %v", got, want)
+	}
+}
+
+// TestSecretValuesTelegramTokenSecretHalf: a probe that prints only the part
+// of the bot token after the colon is masked too.
+func TestSecretValuesTelegramTokenSecretHalf(t *testing.T) {
+	t.Parallel()
+
+	got := secretValues(func(k string) string {
+		if k == "TELEGRAM_TOKEN" {
+			return "1234567890:fake-telegram-secret-1"
+		}
+
+		return ""
+	}, nil)
+	for _, w := range []string{"1234567890:fake-telegram-secret-1", "fake-telegram-secret-1"} {
+		if !slices.Contains(got, w) {
+			t.Errorf("secretValues missing %q: %v", w, got)
+		}
+	}
+	if slices.Contains(got, "1234567890") {
+		t.Errorf("secretValues must not hold the public bot id: %v", got)
+	}
+}
+
+func TestNewMaskerMasksSecrets(t *testing.T) {
+	t.Setenv("BOT_SMTP_PASS", "fake-smtp-password-1")
+
+	m := newMasker(&healthSetup{})
+	if got := m.Mask("login fake-smtp-password-1 ok"); got != "login *** ok" {
+		t.Errorf("Mask = %q", got)
+	}
+}
+
+func TestSecretValuesHTTPURLRawForms(t *testing.T) {
+	t.Parallel()
+
+	cfg := &hcfg.Config{HTTP: []hcfg.HTTP{
+		{URL: "https://u:p%40ss%2Fword1@example.org/x?token=ab%2Bcd%2Fef%3D%3D&k=plain-key-1"},
+	}}
+
+	got := secretValues(func(string) string { return "" }, cfg)
+	for _, w := range []string{"ab%2Bcd%2Fef%3D%3D", "ab+cd/ef==", "p%40ss%2Fword1", "p@ss/word1", "plain-key-1"} {
+		if !slices.Contains(got, w) {
+			t.Errorf("secretValues missing %q: %v", w, got)
+		}
+	}
 }

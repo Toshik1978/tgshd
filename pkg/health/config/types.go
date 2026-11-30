@@ -41,8 +41,11 @@ type Summary struct {
 
 // Common holds the keys shared by every check.
 type Common struct {
-	Interval      Duration `yaml:"interval"`
-	Threshold     Duration `yaml:"threshold"`
+	Interval  Duration `yaml:"interval"`
+	Threshold Duration `yaml:"threshold"`
+	// ResolveAfter is how long a condition must stay good before RESOLVED;
+	// 0 resolves at once.
+	ResolveAfter  Duration `yaml:"resolve_after"`
 	Mode          Mode     `yaml:"mode"`
 	NeedsInternet bool     `yaml:"needs_internet"`
 	// SummaryGroup merges the checks that name the same group into one line

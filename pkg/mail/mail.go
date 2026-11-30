@@ -20,7 +20,7 @@ type Config struct {
 	From string `env:"BOT_SMTP_FROM"`
 	To   string `env:"BOT_SMTP_TO"`
 	User string `env:"BOT_SMTP_USER"`
-	Pass string `env:"BOT_SMTP_PASS"`
+	Pass string `env:"BOT_SMTP_PASS" secret:"true"`
 }
 
 // Enabled reports whether an SMTP relay is configured.

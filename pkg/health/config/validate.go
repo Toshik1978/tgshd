@@ -14,6 +14,7 @@ import (
 	"go.yaml.in/yaml/v3"
 
 	"github.com/Toshik1978/tgshd/pkg/health"
+	"github.com/Toshik1978/tgshd/pkg/health/detail"
 )
 
 // problems accumulates validation failures of one entry.
@@ -83,6 +84,7 @@ func (p *problems) oneOf(key, v string, allowed ...string) {
 func (p *problems) common(c *Common) {
 	p.interval("interval", c.Interval)
 	p.nonNegative("threshold", c.Threshold)
+	p.nonNegative("resolve_after", c.ResolveAfter)
 	p.oneOf("mode", string(c.Mode), string(ModeTLG), string(ModeSMS), string(ModeTLGOrSMS))
 
 	if c.SummaryGroup != "" && !validName(c.SummaryGroup) {
@@ -283,6 +285,7 @@ func validateModemProbe(m *ModemProbe, p *problems) {
 	p.required("phone_env", m.PhoneEnv)
 	m.Weekday, _ = p.schedule(m.WeekdayName, m.Time)
 	p.positive("reply_within", m.ReplyWithin)
+	p.nonNegative("resolve_after", m.ResolveAfter)
 
 	// A probe goes out once a week and may take reply_within to come back,
 	// so a shorter silence would raise a problem every week.
@@ -307,6 +310,7 @@ func validateHTTP(h *HTTP, node *yaml.Node, p *problems) {
 	validateOutputPattern(p, "expect_body", h.ExpectBody)
 	validateOutputPattern(p, "forbid_body", h.ForbidBody)
 	validateAuthRedirect(p, h)
+	validateValue(p, h.Value, true)
 
 	if h.DependsOn != "" {
 		kind, name, ok := strings.Cut(h.DependsOn, "/")
@@ -496,9 +500,36 @@ func validateCommand(c *Command, p *problems) {
 	p.oneOf("timeout_verdict", string(c.TimeoutVerdict), string(TimeoutBroken), string(TimeoutUnreadable))
 	validateOutputPattern(p, "expect_output", c.ExpectOutput)
 	validateOutputPattern(p, "forbid_output", c.ForbidOutput)
+	validateValue(p, c.Value, false)
 
 	if c.Fix != nil {
 		validateFix(c.Fix, p)
+	}
+}
+
+// validateValue checks an optional value block and defaults its non_numeric
+// when a limit is set. allowPath says whether the entry kind reads JSON
+// (http); a command cannot. Every other rule belongs to detail.New, which
+// names the key in its error.
+func validateValue(p *problems, v *Value, allowPath bool) {
+	if v == nil {
+		return
+	}
+
+	if v.Path != "" && !allowPath {
+		p.addf("value.path is only for http entries; use value.capture")
+
+		return
+	}
+
+	if _, err := detail.New(v.DetailConfig(), nil); err != nil {
+		p.addf("%v", err)
+
+		return
+	}
+
+	if v.NonNumeric == "" && (v.Above != nil || v.Below != nil) {
+		v.NonNumeric = NonNumericIgnore
 	}
 }
 
@@ -546,6 +577,7 @@ func cmpDefault(v, def int) int {
 func validateMemory(m *Memory, p *problems) {
 	p.interval("interval", m.Interval)
 	p.nonNegative("threshold", m.Threshold)
+	p.nonNegative("resolve_after", m.ResolveAfter)
 	p.oneOf("mode", string(m.Mode), string(ModeTLG), string(ModeSMS), string(ModeTLGOrSMS))
 
 	p.percent("warn_available_percent", m.WarnAvailablePercent, 99)

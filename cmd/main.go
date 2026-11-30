@@ -250,9 +250,10 @@ func newOneShotLogger(cfg *config) (*zap.Logger, error) {
 	return logger, nil
 }
 
+// config is the daemon's environment. A field tagged secret holds a secret
+// that alert details mask.
 type config struct {
 	AppEnv        string   `env:"APP_ENV"`
-	TelegramToken string   `env:"TELEGRAM_TOKEN"`
 	ChatID        int64    `env:"TELEGRAM_CHAT_ID"`
 	AllowedIDs    []int64  `env:"TELEGRAM_ALLOWED_IDS"    envSeparator:","`
 	TopicAlerts   string   `env:"TELEGRAM_TOPIC_ALERTS"`
@@ -263,15 +264,20 @@ type config struct {
 	NutIP         string   `env:"BOT_NUT_IP"`
 	NutName       string   `env:"BOT_NUT_NAME"`
 	NutUser       string   `env:"BOT_NUT_USER"`
-	NutPassword   string   `env:"BOT_NUT_PASS"`
 	NutWarning    float64  `env:"BOT_NUT_WARN"`
 	NutError      float64  `env:"BOT_NUT_ERR"`
 	ZTEHost       string   `env:"BOT_ZTE_HOST"`
-	ZTEPassword   string   `env:"BOT_ZTE_PASS"`
-	GammuDSN      string   `env:"BOT_GAMMU_DSN"`
 	HealthConfig  string   `env:"BOT_HEALTH_CONFIG"`
 	HostName      string   `env:"BOT_HOST_NAME"`
 	SMSPhone      string   `env:"BOT_SMS_PHONE"`
+
+	// Secrets, masked in alert details (see secretEnvs): "true" masks the
+	// value, "token" also its part after the colon, "dsn" also the password
+	// inside it. SMTP holds BOT_SMTP_PASS, tagged in mail.Config.
+	TelegramToken string `env:"TELEGRAM_TOKEN" secret:"token"`
+	NutPassword   string `env:"BOT_NUT_PASS"   secret:"true"`
+	ZTEPassword   string `env:"BOT_ZTE_PASS"   secret:"true"`
+	GammuDSN      string `env:"BOT_GAMMU_DSN"  secret:"dsn"`
 	SMTP          mail.Config
 
 	// TelegramPoll is parsed only so a malformed BOT_TELEGRAM_POLL fails the

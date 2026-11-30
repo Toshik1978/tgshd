@@ -7,6 +7,11 @@ import (
 	"net"
 	netmail "net/mail"
 	"net/netip"
+	"net/url"
+	"os"
+	"reflect"
+	"slices"
+	"strings"
 	"time"
 
 	"go.uber.org/zap"
@@ -16,6 +21,7 @@ import (
 	"github.com/Toshik1978/tgshd/pkg/health/check/network"
 	"github.com/Toshik1978/tgshd/pkg/health/check/ups"
 	hcfg "github.com/Toshik1978/tgshd/pkg/health/config"
+	"github.com/Toshik1978/tgshd/pkg/health/detail"
 	"github.com/Toshik1978/tgshd/pkg/health/notify"
 	"github.com/Toshik1978/tgshd/pkg/host/lockfile"
 	"github.com/Toshik1978/tgshd/pkg/host/sysfs"
@@ -232,4 +238,224 @@ func buildUPSCheck(u *hcfg.UPS, configured bool, reader upsReader, name string) 
 	chk := ups.New(upsSource{reader: reader}, name)
 
 	return checkSet{Checks: []health.Check{newCheck(upsCheckName, u.Common, chk.Run)}}
+}
+
+// newMasker builds the masker that hides every secret value in alert details.
+func newMasker(hs *healthSetup) *detail.Masker {
+	return detail.NewMasker(secretValues(os.Getenv, hs.Config))
+}
+
+// The kinds of the secret tag on config fields.
+const (
+	secretPlain = "true"
+	secretToken = "token"
+	secretDSN   = "dsn"
+)
+
+// secretEnv is one daemon variable that holds a secret, with its tag kind.
+type secretEnv struct {
+	name, kind string
+}
+
+// secretEnvs lists the variables of the struct type t (nested structs
+// included) whose fields are tagged secret, so a secret added to config is
+// masked without a second list to keep in step.
+func secretEnvs(t reflect.Type) []secretEnv {
+	var out []secretEnv
+
+	for f := range t.Fields() {
+		if f.Type.Kind() == reflect.Struct {
+			out = append(out, secretEnvs(f.Type)...)
+
+			continue
+		}
+
+		kind, ok := f.Tag.Lookup("secret")
+		if !ok {
+			continue
+		}
+
+		name, _, _ := strings.Cut(f.Tag.Get("env"), ",")
+		out = append(out, secretEnv{name: name, kind: kind})
+	}
+
+	return out
+}
+
+// secretValues collects the values of the daemon's secret variables and of
+// every variable the health configuration references, skipping empty ones. A
+// bot token contributes its part after the colon and a gammu DSN its
+// password, so a detail echoing only that part is masked. cfg may be nil.
+func secretValues(getenv func(string) string, cfg *hcfg.Config) []string {
+	envs := secretEnvs(reflect.TypeFor[config]())
+	if cfg != nil {
+		for _, name := range cfg.SecretEnvs() {
+			envs = append(envs, secretEnv{name: name, kind: secretPlain})
+		}
+	}
+
+	var values []string
+	for _, e := range envs {
+		v := getenv(e.name)
+		if v == "" {
+			continue
+		}
+		values = append(values, v)
+		values = append(values, secretParts(e.kind, v)...)
+	}
+
+	if cfg != nil {
+		for i := range cfg.HTTP {
+			values = append(values, urlSecrets(cfg.HTTP[i].URL)...)
+		}
+	}
+
+	return values
+}
+
+// secretParts returns the parts of a secret value of the given kind that are
+// secrets on their own: the part of a bot token after the colon (the part
+// before is the public bot id), the password inside a DSN.
+func secretParts(kind, v string) []string {
+	switch kind {
+	case secretToken:
+		if _, after, ok := strings.Cut(v, ":"); ok && after != "" {
+			return []string{after}
+		}
+	case secretDSN:
+		return dsnPasswords(v)
+	}
+
+	return nil
+}
+
+// urlSecrets returns the userinfo password and every query parameter value of
+// rawURL, which a body echoing the request URL could leak. The username is not
+// a secret and is left out. A URL that does not parse yields none. NewMasker drops values that are too short.
+func urlSecrets(rawURL string) []string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return nil
+	}
+
+	var out []string
+	if u.User != nil {
+		if pw, ok := u.User.Password(); ok {
+			out = append(out, pw, rawPassword(rawURL))
+		}
+	}
+	for _, vs := range u.Query() {
+		out = append(out, vs...)
+	}
+	// The percent-encoded forms, as a server echoing the raw request URL
+	// would show them.
+	for _, pair := range strings.FieldsFunc(u.RawQuery, func(r rune) bool { return r == '&' || r == ';' }) {
+		if _, v, ok := strings.Cut(pair, "="); ok {
+			out = append(out, v)
+		}
+	}
+
+	return slices.DeleteFunc(out, func(v string) bool { return v == "" })
+}
+
+// rawPassword returns the userinfo password of rawURL as written (percent-
+// encoded); empty when there is none.
+func rawPassword(rawURL string) string {
+	_, rest, ok := strings.Cut(rawURL, "://")
+	if !ok {
+		return ""
+	}
+
+	if i := strings.IndexAny(rest, "/?#"); i >= 0 {
+		rest = rest[:i]
+	}
+
+	at := strings.LastIndex(rest, "@")
+	if at < 0 {
+		return ""
+	}
+
+	_, pw, _ := strings.Cut(rest[:at], ":")
+
+	return pw
+}
+
+// dsnPasswords returns the passwords inside a PostgreSQL DSN: in URL form
+// the userinfo password (postgres://user:pass@host/db) and a password query
+// parameter (?password=pass), in key=value form password=pass. Empty ones
+// are left out.
+func dsnPasswords(dsn string) []string {
+	if !strings.Contains(dsn, "://") {
+		if pw := keyValuePassword(dsn); pw != "" {
+			return []string{pw}
+		}
+
+		return nil
+	}
+
+	u, err := url.Parse(dsn)
+	if err != nil {
+		return nil
+	}
+
+	var out []string
+	if u.User != nil {
+		if pw, _ := u.User.Password(); pw != "" {
+			out = append(out, pw)
+		}
+	}
+
+	for _, pw := range u.Query()["password"] {
+		if pw != "" {
+			out = append(out, pw)
+		}
+	}
+
+	return out
+}
+
+// keyValuePassword scans a key=value DSN for password.
+func keyValuePassword(dsn string) string {
+	for rest := strings.TrimSpace(dsn); rest != ""; rest = strings.TrimSpace(rest) {
+		key, after, ok := strings.Cut(rest, "=")
+		if !ok {
+			return ""
+		}
+
+		var val string
+		val, rest = readDSNValue(strings.TrimLeft(after, " "))
+		if strings.TrimSpace(key) == "password" {
+			return val
+		}
+	}
+
+	return ""
+}
+
+// readDSNValue reads one value, honouring single quotes and backslash
+// escapes, and returns it with the text after it.
+func readDSNValue(s string) (value, rest string) {
+	var val strings.Builder
+
+	quoted := strings.HasPrefix(s, "'")
+	if quoted {
+		s = s[1:]
+	}
+
+	i := 0
+	for ; i < len(s); i++ {
+		c := s[i]
+		if c == '\\' && i+1 < len(s) {
+			i++
+			val.WriteByte(s[i])
+
+			continue
+		}
+		if (quoted && c == '\'') || (!quoted && c == ' ') {
+			break
+		}
+		val.WriteByte(c)
+	}
+
+	return val.String(), s[min(i+1, len(s)):]
 }

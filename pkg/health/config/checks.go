@@ -1,6 +1,10 @@
 package config
 
-import "time"
+import (
+	"time"
+
+	"github.com/Toshik1978/tgshd/pkg/health/detail"
+)
 
 // Containers is the container health check.
 type Containers struct {
@@ -47,6 +51,22 @@ type HTTP struct {
 	// AuthRedirect is a host or *.host pattern: a redirect to a matching host
 	// is a refused credential. Empty disables it.
 	AuthRedirect string `yaml:"auth_redirect"`
+
+	// Value extracts a value from the body for the alert detail and limits.
+	Value *Value `yaml:"value"`
+}
+
+// Value extracts one value from a probe answer (the http body or the command
+// output) for the alert detail and optional numeric limits. Exactly one of
+// Path (http only) and Capture is set. NonNumeric defaults to ignore at load.
+type Value struct {
+	Path       string     `yaml:"path"`
+	Capture    string     `yaml:"capture"`
+	Format     string     `yaml:"format"`
+	Decimals   *int       `yaml:"decimals"`
+	Above      *float64   `yaml:"above"`
+	Below      *float64   `yaml:"below"`
+	NonNumeric NonNumeric `yaml:"non_numeric"`
 }
 
 // Freshness is one file-age check.
@@ -92,16 +112,22 @@ type Command struct {
 	ExpectOutput   string         `yaml:"expect_output"`
 	ForbidOutput   string         `yaml:"forbid_output"`
 	TimeoutVerdict TimeoutVerdict `yaml:"timeout_verdict"`
+
+	// Value extracts a value from the combined output (capture only).
+	Value *Value `yaml:"value"`
 }
 
 // ModemProbe is the periodic modem round-trip probe.
 type ModemProbe struct {
-	PhoneEnv    string       `yaml:"phone_env"`
-	WeekdayName string       `yaml:"weekday"`
-	Time        string       `yaml:"time"`
-	ReplyWithin Duration     `yaml:"reply_within"`
-	MaxSilence  Duration     `yaml:"max_silence"`
-	Weekday     time.Weekday `yaml:"-"`
+	PhoneEnv    string   `yaml:"phone_env"`
+	WeekdayName string   `yaml:"weekday"`
+	Time        string   `yaml:"time"`
+	ReplyWithin Duration `yaml:"reply_within"`
+	MaxSilence  Duration `yaml:"max_silence"`
+	// ResolveAfter is how long the probe must stay good before RESOLVED;
+	// 0 resolves at once.
+	ResolveAfter Duration     `yaml:"resolve_after"`
+	Weekday      time.Weekday `yaml:"-"`
 }
 
 // Memory is the memory check and, nested under Guard, the independent memory
@@ -110,7 +136,10 @@ type ModemProbe struct {
 type Memory struct {
 	Interval  Duration `yaml:"interval"`
 	Threshold Duration `yaml:"threshold"`
-	Mode      Mode     `yaml:"mode"`
+	// ResolveAfter is how long the warning must stay good before RESOLVED;
+	// 0 resolves at once.
+	ResolveAfter Duration `yaml:"resolve_after"`
+	Mode         Mode     `yaml:"mode"`
 	// PauseInQuietWindows holds the warnings back during quiet windows; the
 	// guard never pauses.
 	PauseInQuietWindows bool `yaml:"pause_in_quiet_windows"`
@@ -150,4 +179,17 @@ type Guard struct {
 	RecoveryWindow Duration `yaml:"recovery_window"`
 	ActionTimeout  Duration `yaml:"action_timeout"`
 	FailedMode     Mode     `yaml:"failed_mode"`
+}
+
+// DetailConfig converts the block to the form pkg/health/detail compiles.
+func (v Value) DetailConfig() detail.Config {
+	return detail.Config{
+		Path:       v.Path,
+		Capture:    v.Capture,
+		Format:     v.Format,
+		Decimals:   v.Decimals,
+		Above:      v.Above,
+		Below:      v.Below,
+		NonNumeric: detail.NonNumericPolicy(v.NonNumeric),
+	}
 }
