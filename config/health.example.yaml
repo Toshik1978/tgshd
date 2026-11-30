@@ -18,6 +18,14 @@
 # on disks, temperatures or kernel to pause them too. WARNING: a command check with a fix keeps
 # running its probe and its fix through a quiet window when you set it to
 # false, so leave it true unless the fix is safe at any hour.
+#
+# resolve_after (default 0, set per entry, no global default) is also accepted
+# by every check, memory and modem_probe included: the check must stay
+# good this long before RESOLVED is sent. A bad reading while waiting keeps the
+# problem open, sends nothing and restarts the wait; the wait survives a restart.
+# modem_probe gives one good reading per returned SMS, so a value above 0 there
+# delays RESOLVED until the next passing probe after the delay (up to a week
+# away); use it only to calm a flapping probe.
 
 general:
   state_dir: /var/lib/tgshd                 # state database and instance lock
@@ -87,6 +95,7 @@ memory:                                     # absent => no memory check and no g
   warn_available_percent: 15                # 1-99: PROBLEM when MemAvailable stays below this
   warn_swap_percent: 80                     # 1-100; ignored on hosts without swap
   warn_pressure_percent: 10                 # 1-100: PSI "some" avg60, share of time tasks waited for memory
+  # resolve_after: 0                        # default 0: RESOLVED at once; e.g. 15m waits for 15m of good readings
   growth_window: 1h                         # 10m-24h: a service growing by growth_warn within it is a PROBLEM
   growth_warn: 4GB                          # B, KB, MB, GB, TB (powers of 1024)
   growth_exclude: [ "runner-*" ]            # containers or units (names or globs) left out of the growth
@@ -120,6 +129,7 @@ http:
     url: https://app.example.org/health
     interval: 10m
     threshold: 10m
+    resolve_after: 15m                      # default 0: stay good this long before RESOLVED (any check; a bad reading restarts the wait)
     timeout: 15s                            # at most 20s, well inside the 40 s run budget
     status: [200, 399]
     connect_to: 192.0.2.5                   # optional: dial this address, keep URL host for TLS/Host
@@ -136,6 +146,35 @@ http:
     expect_body: '"status"\s*:\s*"ok"'      # optional, RE2: the first 64 KiB of the body must match (judged only when the status is in range)
     forbid_body: 'maintenance'              # optional, RE2: the body must not match
     auth_redirect: "*.login.example.net"    # optional: a redirect to this host (*. = one or more labels, not the bare domain; a non-default port is kept in the shown host) means a refused credential
+    # value: show one value from the response body (the first 64 KiB) in the
+    # alert, and optionally judge it. Only what a path or capture names ever
+    # reaches an alert, never the raw body. Exactly one of path / capture;
+    # unknown keys are errors.
+    value:
+      path: .queue.depth                    # JSON path: .a.b, ["a b"], [0] (http only); "." is the whole body
+      # capture: '"depth":\s*(\d+)'          # instead of path: RE2 over the body, group 1 is the value
+      format: "queue depth {} jobs"         # default "{}"; {} = value, {1}..{9} = capture groups (capture only), {{ }} = literal braces
+      decimals: 0                           # 0-6, rounds a numeric value for display only
+      above: 500                            # PROBLEM when the value is > 500 (equal is good); the text gains " (above 500)"
+      # below: 1                            # PROBLEM when the value is < 1; with above, below must be less than above
+      non_numeric: ignore                   # ignore (default) | problem | unreadable; needs above or below
+      # ignore: a missing or non-number value leaves the condition untouched
+      # problem: it is a PROBLEM, value "unavailable" is not a number
+      # unreadable: after threshold it raises the checker error http/<name>/unreadable
+      # Values of secret env vars (every *_env above and tgshd's own) of 6+
+      # characters are marked as written; then default-ignorable characters
+      # (zero-width space, soft hyphen, variation selectors, …) are dropped,
+      # control characters and Unicode spaces become spaces, runs of spaces
+      # collapse and the ends are trimmed; the secrets folded the same way,
+      # if still 6+ characters, are marked in that text too, so one split by
+      # newlines, extra spaces or invisible characters is still masked. Each
+      # marked run becomes one *** (separating spaces are kept), and the
+      # detail is cut to 100 characters with an ellipsis. The
+      # password in each http check URL's userinfo and every query parameter
+      # value of 6+ characters are masked too (not the username), so a
+      # non-secret query value such as ?station=harbour-12 can show as *** in
+      # a detail. Masking is literal: a secret in another encoding (a JSON \/
+      # escape, base64) is not found; path decodes JSON escapes first.
     summary_group: web                      # optional: merged with other checks of this group
     depends_on: command/port-guard          # optional: skip while that condition is bad (a configured check, not itself, not disks or temperatures)
     needs_internet: false
@@ -167,6 +206,15 @@ command:
     # once with threshold 0). A probe that finishes starts the count again.
     expect_output: "^ok"                    # optional regexp (Go RE2) the output must match
     forbid_output: "(?i)degraded|error"     # optional regexp the output must not match
+    # value (command): capture only (no path). Group 1 of the pattern over the
+    # combined output is the value; a failing probe appends it as the reason:
+    #   command port-guard: probe exited with status 1; no answer within 15s from 192.0.2.5
+    # and a good run shows it alone: command port-guard: <detail>. With
+    # above/below, a failing probe whose value also breaks a limit names it:
+    #   command port-guard: probe exited with status 1; 812 jobs queued (above 500)
+    # Same keys, masking and 100-character cap as for http.
+    value:
+      capture: '(?m)^port-guard: (.+)$'     # RE2; first group is the value
     threshold: 0
     # pause_in_quiet_windows: true is the default; do not set it to false on a
     # command check with a fix unless the fix is safe during a quiet window.
@@ -184,3 +232,4 @@ modem_probe:
   time: "11:02"
   reply_within: 30m
   max_silence: 8d                           # longer than a week plus reply_within
+  # resolve_after: 0                        # default 0; above 0 waits for the next passing probe after the delay

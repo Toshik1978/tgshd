@@ -275,7 +275,7 @@ always reported at once.
 | `concurrency` | `4` | Checks run at the same time |
 | `telegram_failing_after` | `15m` | Telegram failing this long sends one email notice |
 
-**Keys every check accepts** (`modem_probe` takes none of them):
+**Keys every check accepts** (`modem_probe` takes only `resolve_after` of them):
 
 | Key | Default | Meaning |
 | :--- | :--- | :--- |
@@ -283,6 +283,7 @@ always reported at once.
 | `threshold` | per check, below | How long a condition must stay bad before its PROBLEM is sent; `0` sends it at once |
 | `mode` | `tlg` | `tlg`, `sms` or `tlg-or-sms` (SMS needs gammu and `BOT_SMS_PHONE`) |
 | `needs_internet` | `false` (`true` for an `http` entry with `doh`) | Skip the check while the `network` check finds the internet down or has not read it yet |
+| `resolve_after` | `0` | How long the check must stay good before its RESOLVED is sent (see [Value detail and `resolve_after`](#value-detail-and-resolve_after)); set per entry, there is no global default; `memory` and `modem_probe` take it too |
 | `pause_in_quiet_windows` | `true`; `false` for `disks`, `temperatures`, `kernel` | Hold the check back during quiet windows |
 | `summary_group` | none | Checks naming the same group (`[a-z0-9-]+`) share one line of the weekly summary; no effect on `disks`, `temperatures` and `kernel` |
 
@@ -297,10 +298,10 @@ always reported at once.
 | `kernel` | EDAC memory error counters and the kernel log (read continuously) | `15m` / `0` | — |
 | `memory` | Available memory, swap, memory pressure, service growth and containers without a memory limit; its `guard` restarts a runaway service (see [Memory protection](#memory-protection)) | `1m` / `5m` | `warn_available_percent` (`15`), `warn_swap_percent` (`80`), `warn_pressure_percent` (`10`), `growth_window` (`1h`), `growth_warn` (`4GB`), `growth_exclude`, `audit_exclude`, `guard` |
 | `containers` | Docker container health | `5m` / `15m` | `exclude` (globs on the container name) |
-| `http` (list) | One endpoint per entry | `10m` / `10m` | `name`, `url`, `timeout` (`15s`, at most `20s`), `status` (`[200, 399]`), `connect_to` or `doh`, `header` or `headers` (never both), `expect_body` and `forbid_body` (Go RE2 on the first 64 KiB of the body), `auth_redirect`, `follow_redirects` (`false`: a redirect is judged by its own status), `auth_refusal` (`down` or `checker_error`: what a refused credential means: a 401/403, or a redirect matching `auth_redirect`), `depends_on`, `container` (also require this container healthy) |
+| `http` (list) | One endpoint per entry | `10m` / `10m` | `name`, `url`, `timeout` (`15s`, at most `20s`), `status` (`[200, 399]`), `connect_to` or `doh`, `header` or `headers` (never both), `expect_body` and `forbid_body` (Go RE2 on the first 64 KiB of the body), `auth_redirect`, `follow_redirects` (`false`: a redirect is judged by its own status), `auth_refusal` (`down` or `checker_error`: what a refused credential means: a 401/403, or a redirect matching `auth_redirect`), `depends_on`, `container` (also require this container healthy), `value` (see [Value detail and `resolve_after`](#value-detail-and-resolve_after)) |
 | `freshness` (list) | Age of a status stamp: a file's mtime or a Unix time in a file or at a URL | `15m` / `0` | `name`, `path` or `url` (exactly one), `content` (`epoch` or `mtime`), `max_age`, `future_tolerance` (`1h`), and for `url`: `timeout` (`15s`, at most `20s`) and `header` or `headers` |
-| `command` (list) | A probe command you provide, with an optional fix | `5m` / `0` | `name`, `run` (argv, no shell), `timeout` (`20s`, at most `20s`), `expect_output` and `forbid_output` (Go RE2), `timeout_verdict` (`broken`, or `unreadable`: a timeout raises a checker error only after it has lasted `threshold`), `fix`, `report` |
-| `modem_probe` | A weekly SMS round trip through the modem (needs `BOT_GAMMU_DSN`) | weekly | `phone_env`, `weekday` (`sunday`), `time` (`11:02`), `reply_within` (`30m`), `max_silence` (`8d`, longer than a week plus `reply_within`) |
+| `command` (list) | A probe command you provide, with an optional fix | `5m` / `0` | `name`, `run` (argv, no shell), `timeout` (`20s`, at most `20s`), `expect_output` and `forbid_output` (Go RE2), `timeout_verdict` (`broken`, or `unreadable`: a timeout raises a checker error only after it has lasted `threshold`), `fix`, `report`, `value` (`capture` only; see [Value detail and `resolve_after`](#value-detail-and-resolve_after)) |
+| `modem_probe` | A weekly SMS round trip through the modem (needs `BOT_GAMMU_DSN`) | weekly | `phone_env`, `weekday` (`sunday`), `time` (`11:02`), `reply_within` (`30m`), `max_silence` (`8d`, longer than a week plus `reply_within`), `resolve_after` (`0`; see the Modem probe section below) |
 
 A `summary` section (`weekday`, default `monday`; `time`, default `09:00`)
 enables the weekly summary.
@@ -343,6 +344,108 @@ no configured check raises, or names a `disks` or `temperatures` condition
 why `http`, `freshness` and `command` timeouts are at most `20s`: a hung probe
 is judged (a PROBLEM, and a strike towards a `command` fix) instead of being
 abandoned.
+
+### Value detail and `resolve_after`
+
+An `http` or `command` entry may carry a **`value`** block that pulls one value
+out of the answer, shows it in the alert and, optionally, judges it against
+numeric limits. Without a `value` block the alert text is unchanged. Exactly
+one of `path` and `capture` is required; unknown keys are errors.
+
+| Key | Default | Meaning |
+| :--- | :--- | :--- |
+| `path` | none | JSON path into the body (first 64 KiB): `.a.b`, `["a b"]`, `[0]`, chained as in `.items[0].value`; `.` is the whole document. `http` only |
+| `capture` | none | Go RE2 over the body (`http`) or the combined output (`command`); group 1 is the value |
+| `format` | `{}` | Detail template: `{}` is the value, `{1}`..`{9}` are capture groups (`capture` only), `{{` and `}}` are literal braces |
+| `decimals` | unset | `0`-`6`: rounds a numeric value for display only; limits use the exact number |
+| `above` | unset | Bad when the value is greater than this (equal is good) |
+| `below` | unset | Bad when the value is less than this; with `above`, `below` must be the smaller |
+| `non_numeric` | `ignore` | What a missing or non-number value means when a limit is set (needs `above` or `below`): `ignore` leaves the condition untouched, `problem` is a PROBLEM, `unreadable` raises the checker error `http/<name>/unreadable` or `command/<name>/unreadable` once the value has stayed non-numeric for `threshold` |
+
+**Strict extraction.** Only what an explicit `path` or `capture` selects can
+reach an alert; the raw body or output is never shown. The detail is also
+sanitised in four steps. The secrets are the values of tgshd's own secret
+variables (`TELEGRAM_TOKEN` and its part after the colon, `BOT_SMTP_PASS`,
+`BOT_GAMMU_DSN` and the password in it, `BOT_NUT_PASS`, `BOT_ZTE_PASS`), of
+every variable named by a `*_env` key in the health file (header
+`value_env`, `phone_env`), and the password in the userinfo of each `http`
+check URL and every query parameter value in it (the username is not a
+secret, and a non-secret query value of 6 or more characters, such as
+`?station=harbour-12`, can also show as `***`). Values shorter than 6
+characters are not masked.
+
+1. Every secret is marked where it appears as written, so one that holds a
+   newline or padding, such as a password read from a file with its newline,
+   is caught.
+2. The text is folded: default-ignorable characters (zero-width space, soft
+   hyphen, combining grapheme joiner, variation selectors, Hangul fillers,
+   and every other character Unicode marks as default-ignorable) and the
+   braille blank U+2800 are dropped; control characters, newlines and every
+   Unicode space (such as a no-break space or an ideographic space) become
+   spaces; runs of spaces collapse to one; and the ends are trimmed.
+3. Every secret is folded the same way and, when it still has 6 or more
+   characters, marked in the folded text too, so a secret split across
+   lines, by extra or look-alike spaces or by an invisible character is
+   still masked. A secret that is 6 characters only through padding is not
+   marked in its short folded form, so ordinary text is not garbled. Each
+   run of marked text, from either step, becomes one `***`; a space that
+   separates it from the next word is kept.
+4. The detail is cut to 100 characters, ending with `…`.
+
+Masking is literal: a secret is found only as it is written. One that the
+answer carries in another encoding, such as a JSON `\/` escape,
+percent-encoding or base64, is not recognised; the percent-encoded forms of
+the URL secrets are the one exception. For JSON prefer `path`, which decodes
+escapes before the value is masked.
+
+A value is a number when it is written in decimal: an optional sign, digits
+with an optional fraction, and an optional exponent (`-3`, `78.4321`, `1e3`),
+as a JSON number or a string, with surrounding spaces ignored. `NaN`,
+infinities, `1_000` and `0x10` are not numbers.
+
+```yaml
+http:
+  - name: queue-depth
+    url: http://192.0.2.10:8080/api/queue
+    headers:
+      - { name: Authorization, value_env: QUEUE_TOKEN, prefix: "Bearer " }
+    threshold: 10m
+    resolve_after: 15m
+    value:
+      path: .depth
+      format: "{} jobs queued"
+      above: 500
+      non_numeric: problem
+
+command:
+  - name: job-probe
+    run: [ "/usr/local/bin/job-probe" ]
+    value:
+      capture: '(?m)^job-probe: (.+)$'
+```
+
+The alert texts:
+
+| Situation | Text |
+| :--- | :--- |
+| `http`, value breaks a limit | `http queue-depth: 812 jobs queued (above 500)` |
+| `http`, recovered | `http queue-depth: 120 jobs queued` |
+| `http`, status out of range | `http queue-depth: status 503, expected 200-399` (the body is not read, no detail) |
+| `http`, `non_numeric: problem` | `http queue-depth: value "unavailable" is not a number` |
+| `http`, `non_numeric: problem`, value not found | `http queue-depth: value not found` |
+| `http`, body pattern fails and the value breaks a limit | `http queue-depth: status 200; body does not match expect_body; 812 jobs queued (above 500)` |
+| `command`, non-zero exit with a capture | `command job-probe: probe exited with status 1; no answer within 15s from worker` |
+| `command`, non-zero exit and the value breaks a limit | `command queue-probe: probe exited with status 1; 812 jobs queued (above 500)` |
+| `command`, `non_numeric: problem`, value not found | `command job-probe: value not found` |
+| `command`, good with a detail | `command job-probe: <detail>` |
+
+A detail that changes while a PROBLEM is open sends no new alert; `/status` and
+the weekly summary show the latest text.
+
+**`resolve_after`** (every check, `memory` and `modem_probe` included; default `0`, which sends
+RESOLVED at once) keeps a recovered problem open until the check has stayed
+good for that long. A bad reading while waiting keeps the problem open, sends
+nothing and restarts the wait. The wait survives a restart.
 
 ### Behaviour
 
@@ -598,6 +701,10 @@ the send fails (it is retried every minute until it goes out), when the reply
 has not come back within `reply_within`, or when no probe has come back for
 `max_silence` (which must be longer than a week plus `reply_within`); the next
 returned probe resolves it.
+The probe gives one good reading per returned SMS, so `resolve_after` above `0`
+keeps the problem open until the next probe that passes after that delay, which
+can be a week away. Its main use is calming a flapping probe; leave it at `0`
+otherwise.
 `phone_env` names the environment variable holding the modem's number, so the
 number stays out of the YAML:
 
@@ -608,6 +715,7 @@ modem_probe:
   time: "11:02"
   reply_within: 30m
   max_silence: 8d
+  resolve_after: 0         # optional; above 0 waits for the next passing probe after that delay
 ```
 
 The probe needs `BOT_GAMMU_DSN`; without it the section is reported as a

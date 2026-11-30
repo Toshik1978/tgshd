@@ -87,6 +87,7 @@ group, gated behind an env-var check in `main()`.
 | `pkg/health/report` | Telegram reply and weekly-summary text (`/status`, `/history`, `/temp`, `/disks`, summary) |
 | `pkg/health/memguard` | Pure memory-guard decision loop: danger detection, culprit choice, restart/stop/kill actions, episode state (no I/O; actuator, reporter and clock are interfaces) |
 | `pkg/health/check/memory` | `memory` check: available/swap/pressure, per-service growth, container memory-limit audit |
+| `pkg/health/detail` | Pure value detail for `http`/`command` checks: value extraction by JSON path or RE2 capture, format/decimals rendering, secret masking and sanitising, limit verdict |
 | `pkg/health/store` | SQLite state and history store that survives restarts |
 | `pkg/health/check/*` | One pure package per check type (`network`, `ups`, `disks`, `temps`, `kernel`, `memory`, `containers`, `httpcheck`, `freshness`, `command`, `modemprobe`); I/O behind small source interfaces |
 | `pkg/host/*` | Thin host adapters behind the check sources: `smartctl`, `nvidia`, `hwmon`, `edac`, `kmsg`, `sysfs`, `docker`, `execprobe`, `journal` (`journalctl`, previous-boot kernel tail), `procmem` (`/proc` memory, pressure, per-process RSS), `cgroupmem` (cgroup v2 service memory, `cgroup.kill`), `systemctl` (restart/stop units), `httpstamp` (freshness stamp over HTTP), `lockfile` (heartbeat and state lock) |
