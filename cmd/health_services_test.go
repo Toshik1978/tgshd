@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -32,6 +33,7 @@ import (
 	"github.com/Toshik1978/tgshd/pkg/health/check/httpcheck"
 	"github.com/Toshik1978/tgshd/pkg/health/check/memory"
 	hcfg "github.com/Toshik1978/tgshd/pkg/health/config"
+	"github.com/Toshik1978/tgshd/pkg/health/detail"
 	"github.com/Toshik1978/tgshd/pkg/health/runner"
 	"github.com/Toshik1978/tgshd/pkg/health/store"
 	"github.com/Toshik1978/tgshd/pkg/host/docker"
@@ -159,8 +161,8 @@ func TestServiceChecksFollowTheConfig(t *testing.T) {
 	logger := zap.NewNop()
 	for _, hs := range []*healthSetup{{}, {Config: &hcfg.Config{}}} {
 		for name, set := range map[string]checkSet{
-			"containers": containersChecks(hs, d), "http": httpChecks(hs, d),
-			"freshness": freshnessChecks(hs), "command": commandChecks(hs, d, logger),
+			"containers": containersChecks(hs, d), "http": httpChecks(hs, d, nil),
+			"freshness": freshnessChecks(hs), "command": commandChecks(hs, d, nil, logger),
 		} {
 			if len(set.Checks)+len(set.Errors)+len(set.Persisters)+len(set.Background)+len(set.Fixes) != 0 {
 				t.Fatalf("%s without a section: %+v", name, set)
@@ -187,14 +189,14 @@ func TestServiceChecksFollowTheConfig(t *testing.T) {
 		len(set.Persisters) != 1 {
 		t.Fatalf("containers section: %+v", set)
 	}
-	if set := httpChecks(hs, d); len(set.Checks) != 2 || len(set.Errors) != 0 {
+	if set := httpChecks(hs, d, nil); len(set.Checks) != 2 || len(set.Errors) != 0 {
 		t.Fatalf("http entries: %+v", set)
 	}
 	// One shared state persists every freshness entry.
 	if set := freshnessChecks(hs); len(set.Checks) != 2 || len(set.Persisters) != 1 {
 		t.Fatalf("freshness entries: %+v", set)
 	}
-	if set := commandChecks(hs, d, logger); len(set.Checks) != 1 || len(set.Persisters) != 1 ||
+	if set := commandChecks(hs, d, nil, logger); len(set.Checks) != 1 || len(set.Persisters) != 1 ||
 		len(set.Fixes) != 1 || set.Checks[0].Name != "command/queue" {
 		t.Fatalf("command entries: %+v", set)
 	}
@@ -218,7 +220,7 @@ func TestBuildHTTPChecksUsesEachEntrysSettings(t *testing.T) {
 		{Name: "broken", URL: "ftp://files.example.org/", Common: commonOf(time.Minute, 0)},
 	}
 
-	set := buildHTTPChecks(entries, lazyOver(&fakeDocker{}, nil))
+	set := buildHTTPChecks(entries, lazyOver(&fakeDocker{}, nil), nil)
 	if len(set.Checks) != 2 {
 		t.Fatalf("checks = %+v", set.Checks)
 	}
@@ -249,7 +251,7 @@ func TestHTTPCheckJudgesItsContainer(t *testing.T) {
 	set := buildHTTPChecks([]hcfg.HTTP{{
 		Name: "app", URL: srv.URL, Timeout: hcfg.Duration(5 * time.Second), Status: [2]int{200, 399},
 		Container: "web", Common: commonOf(time.Minute, 0),
-	}}, d)
+	}}, d, nil)
 
 	res := set.Checks[0].Run(t.Context())
 	if !hasKey(res.Readings, "http/app", health.Bad) || res.Err != nil {
@@ -269,7 +271,7 @@ func TestHTTPCheckJudgesAMissingContainerDown(t *testing.T) {
 	set := buildHTTPChecks([]hcfg.HTTP{{
 		Name: "app", URL: srv.URL, Timeout: hcfg.Duration(5 * time.Second), Status: [2]int{200, 399},
 		Container: "web", Common: commonOf(time.Minute, 0),
-	}}, d)
+	}}, d, nil)
 
 	res := set.Checks[0].Run(t.Context())
 	if !hasKey(res.Readings, "http/app", health.Bad) || res.Err != nil {
@@ -343,7 +345,7 @@ func TestMissingDockerLeavesOnlyDockerChecksUnknown(t *testing.T) {
 	d := newLazyDocker(lc)
 	lc.RequireStart()
 	defer lc.RequireStop()
-	set := mergeCheckSets([]checkSet{containersChecks(hs, d), httpChecks(hs, d), freshnessChecks(hs)})
+	set := mergeCheckSets([]checkSet{containersChecks(hs, d), httpChecks(hs, d, nil), freshnessChecks(hs)})
 	if len(set.Errors) != 0 {
 		t.Fatalf("start errors = %+v; a missing Docker must not stop anything", set.Errors)
 	}
@@ -565,7 +567,7 @@ func TestCommandFixesAreHandedToTheRunner(t *testing.T) {
 		api := &fakeDocker{containers: map[string]docker.Container{"worker": {Name: "worker"}}}
 		cmd := failingCommand(hcfg.Fix{RestartContainer: "worker"}, tt.report)
 		cmd.Mode = tt.mode
-		set := buildCommandChecks([]hcfg.Command{cmd}, probe, lazyOver(api, nil), false, zap.NewNop())
+		set := buildCommandChecks([]hcfg.Command{cmd}, probe, lazyOver(api, nil), false, zap.NewNop(), nil)
 
 		res := set.Checks[0].Run(t.Context())
 		if !hasKey(res.Readings, "command/queue", health.Bad) {
@@ -596,7 +598,7 @@ func TestCommandOutputPatternsReachTheCheck(t *testing.T) {
 	cmd := failingCommand(hcfg.Fix{RestartContainer: "worker"}, hcfg.ReportAlert)
 	cmd.Fix = nil
 	cmd.ForbidOutput = "DEGRADED"
-	set := buildCommandChecks([]hcfg.Command{cmd}, probe, lazyOver(&fakeDocker{}, nil), false, zap.NewNop())
+	set := buildCommandChecks([]hcfg.Command{cmd}, probe, lazyOver(&fakeDocker{}, nil), false, zap.NewNop(), nil)
 
 	res := set.Checks[0].Run(t.Context())
 	if !hasKey(res.Readings, "command/queue", health.Bad) || !strings.Contains(res.Readings[0].Text, "forbid_output") {
@@ -623,7 +625,7 @@ func TestOneShotCommandChecksNeverFix(t *testing.T) {
 			probe := &fakeProbe{codes: map[string]int{"queue-ok": 1}}
 			api := &fakeDocker{containers: map[string]docker.Container{"worker": {Name: "worker"}}}
 			cmd := failingCommand(tt.fix, hcfg.ReportAlert)
-			set := buildCommandChecks([]hcfg.Command{cmd}, probe, lazyOver(api, nil), true, zap.NewNop())
+			set := buildCommandChecks([]hcfg.Command{cmd}, probe, lazyOver(api, nil), true, zap.NewNop(), nil)
 
 			res := set.Checks[0].Run(t.Context())
 			if !hasKey(res.Readings, "command/queue", health.Bad) || res.Err != nil {
@@ -687,7 +689,7 @@ func TestDaemonCommandFixRuns(t *testing.T) {
 	cmd := failingCommand(hcfg.Fix{Run: []string{"touch", marker}}, hcfg.ReportJournal)
 	cmd.Run = []string{"false"}
 	hs := &healthSetup{Config: &hcfg.Config{Command: []hcfg.Command{cmd}}}
-	set := commandChecks(hs, lazyOver(&fakeDocker{}, nil), zap.NewNop())
+	set := commandChecks(hs, lazyOver(&fakeDocker{}, nil), nil, zap.NewNop())
 
 	set.Checks[0].Run(t.Context())
 	if _, err := os.Stat(marker); err != nil {
@@ -786,7 +788,7 @@ func TestSummaryGroups(t *testing.T) {
 	set := mergeCheckSets([]checkSet{
 		buildNetworkCheck(cfg.Network, fakeGateway{}, fakePinger{}),
 		buildUPSCheck(cfg.UPS, true, nil, "ups"),
-		containersChecks(hs, d), httpChecks(hs, d), freshnessChecks(hs), commandChecks(hs, d, zap.NewNop()),
+		containersChecks(hs, d), httpChecks(hs, d, nil), freshnessChecks(hs), commandChecks(hs, d, nil, zap.NewNop()),
 	})
 	if len(set.Errors) != 0 {
 		t.Fatalf("start errors: %+v", set.Errors)
@@ -936,13 +938,15 @@ func TestHTTPCheckJudgesTheFirstResponseOfARedirect(t *testing.T) {
 			Common: commonOf(time.Minute, 0),
 		}
 	}
-	bad := buildHTTPChecks([]hcfg.HTTP{entry([2]int{200, 299})}, lazyOver(&fakeDocker{}, nil)).Checks[0].Run(
+	bad := buildHTTPChecks([]hcfg.HTTP{entry([2]int{200, 299})}, lazyOver(&fakeDocker{}, nil), nil).Checks[0].Run(
 		t.Context(),
 	)
 	if !hasKey(bad.Readings, "http/app", health.Bad) {
 		t.Fatalf("result = %+v, want Bad: the 302 is outside 200-299", bad)
 	}
-	ok := buildHTTPChecks([]hcfg.HTTP{entry([2]int{300, 399})}, lazyOver(&fakeDocker{}, nil)).Checks[0].Run(t.Context())
+	ok := buildHTTPChecks([]hcfg.HTTP{entry([2]int{300, 399})}, lazyOver(&fakeDocker{}, nil), nil).Checks[0].Run(
+		t.Context(),
+	)
 	if !hasKey(ok.Readings, "http/app", health.Good) {
 		t.Fatalf("result = %+v, want OK: the 302 is inside 300-399", ok)
 	}
@@ -1001,7 +1005,7 @@ func TestHTTPCheckResolvesThroughItsDoHEndpoint(t *testing.T) {
 	set := buildHTTPChecks([]hcfg.HTTP{{
 		Name: "app", URL: "http://app.example.org:" + port + "/", DoH: dohSrv.URL,
 		Timeout: hcfg.Duration(5 * time.Second), Status: [2]int{200, 299}, Common: commonOf(time.Minute, 0),
-	}}, lazyOver(&fakeDocker{}, nil))
+	}}, lazyOver(&fakeDocker{}, nil), nil)
 
 	res := set.Checks[0].Run(t.Context())
 	if res.Err != nil || !hasKey(res.Readings, "http/app", health.Good) {
@@ -1032,6 +1036,7 @@ func TestCommandCheckJudgesItsOutputThroughTheRunner(t *testing.T) {
 	set := commandChecks(
 		&healthSetup{Config: &hcfg.Config{Command: []hcfg.Command{entry}}},
 		lazyOver(&fakeDocker{}, nil),
+		nil,
 		zap.NewNop(),
 	)
 
@@ -1123,5 +1128,79 @@ func TestLazyDockerAuditsMemoryLimits(t *testing.T) {
 	broken := lazyOver(nil, errors.New("bad DOCKER_HOST"))
 	if _, err := broken.AuditContainers(t.Context()); !errors.Is(err, errDockerUnavailable) {
 		t.Fatalf("no client: err = %v, want errDockerUnavailable", err)
+	}
+}
+
+// TestCommandValueDetailMasksSecrets: a command check built from config with a
+// value block shows *** where its captured detail holds a daemon secret.
+func TestCommandValueDetailMasksSecrets(t *testing.T) {
+	t.Setenv("BOT_SMTP_PASS", "fake-smtp-password-1")
+
+	entry := failingCommand(hcfg.Fix{}, hcfg.ReportAlert)
+	entry.Fix = nil
+	entry.Value = &hcfg.Value{Capture: `pass=(\S+)`}
+	hs := &healthSetup{Config: &hcfg.Config{Command: []hcfg.Command{entry}}}
+	probe := &fakeProbe{
+		codes: map[string]int{"queue-ok": 1},
+		out:   map[string]string{"queue-ok": "pass=fake-smtp-password-1"},
+	}
+
+	set := buildCommandChecks(
+		hs.Config.Command,
+		probe,
+		lazyOver(&fakeDocker{}, nil),
+		false,
+		zap.NewNop(),
+		newMasker(hs),
+	)
+
+	res := set.Checks[0].Run(t.Context())
+	if len(res.Readings) == 0 || strings.Contains(res.Readings[0].Text, "fake-smtp-password-1") ||
+		!strings.Contains(res.Readings[0].Text, "***") {
+		t.Fatalf("result = %+v, want the secret masked", res)
+	}
+}
+
+// TestHTTPValueDetailMasksURLSecrets proves the gathered URL secrets reach the
+// detail masker: a server echoing the request's token and basic-auth password
+// must not leak them into the reading text.
+func TestHTTPValueDetailMasksURLSecrets(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, pass, _ := r.BasicAuth()
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"echo": r.URL.Query().Get("token") + "/" + pass,
+		})
+	}))
+	t.Cleanup(srv.Close)
+
+	rawURL := strings.Replace(srv.URL, "http://", "http://fake-user-1:fake-pass-1@", 1) + "/x?token=fake-token-1"
+	e := hcfg.HTTP{
+		Name:    "web-app",
+		URL:     rawURL,
+		Timeout: hcfg.Duration(5 * time.Second),
+		Status:  [2]int{200, 399},
+		Value:   &hcfg.Value{Path: ".echo", Format: "got {}"},
+	}
+
+	masker := detail.NewMasker(secretValues(func(string) string { return "" }, &hcfg.Config{HTTP: []hcfg.HTTP{e}}))
+	chk, err := httpcheck.New(e, httpcheck.Options{
+		LookupEnv: func(string) (string, bool) { return "", false },
+		Masker:    masker,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	res := chk.Run(t.Context())
+	if len(res.Readings) != 1 {
+		t.Fatalf("readings = %+v (err %v)", res.Readings, res.Err)
+	}
+
+	text := res.Readings[0].Text
+	leaked := strings.Contains(text, "fake-token-1") || strings.Contains(text, "fake-pass-1")
+	if leaked || !strings.Contains(text, "***") {
+		t.Fatalf("text = %q, want secrets masked as ***", text)
 	}
 }

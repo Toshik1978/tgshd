@@ -23,6 +23,7 @@ import (
 	"github.com/Toshik1978/tgshd/pkg/health/check/memory"
 	"github.com/Toshik1978/tgshd/pkg/health/check/network"
 	hcfg "github.com/Toshik1978/tgshd/pkg/health/config"
+	"github.com/Toshik1978/tgshd/pkg/health/detail"
 	"github.com/Toshik1978/tgshd/pkg/health/runner"
 	"github.com/Toshik1978/tgshd/pkg/health/store"
 	"github.com/Toshik1978/tgshd/pkg/host/docker"
@@ -89,12 +90,12 @@ func buildContainersCheck(c *hcfg.Containers, src containers.Source, now func() 
 }
 
 // httpChecks provides one http check per configured entry.
-func httpChecks(hs *healthSetup, d *lazyDocker) checkSet {
+func httpChecks(hs *healthSetup, d *lazyDocker, m *detail.Masker) checkSet {
 	if hs.Config == nil || len(hs.Config.HTTP) == 0 {
 		return checkSet{}
 	}
 
-	return buildHTTPChecks(hs.Config.HTTP, d)
+	return buildHTTPChecks(hs.Config.HTTP, d, m)
 }
 
 // buildHTTPChecks builds one check per entry, named by its condition key, with
@@ -102,11 +103,11 @@ func httpChecks(hs *healthSetup, d *lazyDocker) checkSet {
 // entry that sets doh resolves through its own DoH resolver; the container
 // requirement is judged by Docker. An entry that cannot be built is a start
 // error and the others still run.
-func buildHTTPChecks(entries []hcfg.HTTP, ctrs httpcheck.Containers) checkSet {
+func buildHTTPChecks(entries []hcfg.HTTP, ctrs httpcheck.Containers, m *detail.Masker) checkSet {
 	var set checkSet
 	for i := range entries {
 		e := &entries[i]
-		opts := httpcheck.Options{Containers: ctrs}
+		opts := httpcheck.Options{Containers: ctrs, Masker: m}
 		if e.DoH != "" {
 			// The default client has no timeout of its own; the check bounds
 			// every lookup by the entry's timeout.
@@ -177,12 +178,12 @@ func freshnessChecks(hs *healthSetup) checkSet {
 // commandChecks provides one command check per configured entry. Under
 // check --once (hs.OneShot) no fix is ever taken: the run reports what it
 // would fix instead.
-func commandChecks(hs *healthSetup, d *lazyDocker, logger *zap.Logger) checkSet {
+func commandChecks(hs *healthSetup, d *lazyDocker, m *detail.Masker, logger *zap.Logger) checkSet {
 	if hs.Config == nil || len(hs.Config.Command) == 0 {
 		return checkSet{}
 	}
 
-	return buildCommandChecks(hs.Config.Command, execprobe.Runner{}, d, hs.OneShot, logger)
+	return buildCommandChecks(hs.Config.Command, execprobe.Runner{}, d, hs.OneShot, logger, m)
 }
 
 // buildCommandChecks builds one check per entry, named by its condition key.
@@ -192,8 +193,9 @@ func commandChecks(hs *healthSetup, d *lazyDocker, logger *zap.Logger) checkSet 
 // only reported as what would have been done (command.WithDryRun).
 func buildCommandChecks(
 	entries []hcfg.Command, probes command.Runner, d command.Docker, dryRun bool, logger *zap.Logger,
+	m *detail.Masker,
 ) checkSet {
-	var opts []command.Option
+	opts := []command.Option{command.WithMasker(m)}
 	if dryRun {
 		opts = append(opts, command.WithDryRun())
 	}

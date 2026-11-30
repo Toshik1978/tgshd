@@ -16,6 +16,7 @@ import (
 
 	"github.com/Toshik1978/tgshd/pkg/health"
 	"github.com/Toshik1978/tgshd/pkg/health/config"
+	"github.com/Toshik1978/tgshd/pkg/health/detail"
 )
 
 const fixWindow = time.Hour
@@ -58,6 +59,11 @@ type Check struct {
 	expect, forbid *regexp.Regexp
 	patternErr     error
 
+	// value extracts the detail shown in the reading (value block); nil when
+	// the entry sets none. masker hides secrets in it (nil masks nothing).
+	value  *detail.Spec
+	masker *detail.Masker
+
 	// dryRun reports fixes without taking them (check --once).
 	dryRun bool
 
@@ -80,6 +86,12 @@ func WithDryRun() Option {
 	return func(c *Check) { c.dryRun = true }
 }
 
+// WithMasker hides known secret values in the value detail. Without it
+// nothing is masked.
+func WithMasker(m *detail.Masker) Option {
+	return func(c *Check) { c.masker = m }
+}
+
 // New builds the check. docker may be nil (the container runtime may be
 // missing at start); a container fix then fails at run time with a checker
 // error. log may be nil.
@@ -93,6 +105,13 @@ func New(
 	c.expect, c.forbid, c.patternErr = compilePatterns(cfg)
 	for _, o := range opts {
 		o(c)
+	}
+	// Built after the options: the masker arrives through WithMasker. The
+	// loader validates the block, so a failure is a hand-built config.
+	if cfg.Value != nil && c.patternErr == nil {
+		if c.value, c.patternErr = detail.New(cfg.Value.DetailConfig(), c.masker); c.patternErr != nil {
+			c.patternErr = fmt.Errorf("command %q: value: %w", cfg.Name, c.patternErr)
+		}
 	}
 
 	return c
@@ -182,7 +201,8 @@ func (c *Check) Run(ctx context.Context) health.CheckResult {
 		(errors.Is(pctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded))
 	cancel()
 
-	var text string
+	var text, shown string
+
 	switch {
 	case timedOut && c.cfg.TimeoutVerdict == config.TimeoutUnreadable:
 		// No strike, no fix: the probe could not be read, not judged.
@@ -191,27 +211,97 @@ func (c *Check) Run(ctx context.Context) health.CheckResult {
 		text = timeoutText(timeout, limit)
 	case err != nil:
 		return health.CheckResult{Err: fmt.Errorf("run probe %q: %w", c.cfg.Name, err)}
-	case code != 0:
-		text = fmt.Sprintf("probe exited with status %d", code)
 	default:
-		text = c.judgeOutput(output)
+		var res *health.CheckResult
+		if text, shown, res = c.judgeExit(code, output); res != nil {
+			return *res
+		}
 	}
 
-	return c.record(ctx, text)
+	return c.record(ctx, text, shown)
+}
+
+// judgeExit judges a probe that ran to its end: a non-zero exit, then the
+// patterns, then, only if both pass, the value. A bad reading stands whatever
+// the value says. A non-nil res settles the run without a reading to record.
+func (c *Check) judgeExit(code int, output []byte) (text, shown string, res *health.CheckResult) {
+	ev := c.evaluate(output)
+	if code != 0 {
+		return fmt.Sprintf("probe exited with status %d", code), alongside(ev), nil
+	}
+	if text = c.judgeOutput(output); text != "" {
+		return text, alongside(ev), nil
+	}
+
+	return c.limitVerdict(ev)
+}
+
+// alongside is what a bad exit or pattern shows after its reason: the
+// value's reason when the value is bad too (it names the broken limit, as the
+// http check does), else the plain detail.
+func alongside(ev detail.Outcome) string {
+	if ev.Action == detail.Bad {
+		return ev.Reason
+	}
+
+	return ev.Detail
+}
+
+// evaluate is the value block's outcome on the probe output; zero without a
+// value block.
+func (c *Check) evaluate(output []byte) detail.Outcome {
+	if c.value == nil {
+		return detail.Outcome{}
+	}
+
+	return c.value.Evaluate(output)
+}
+
+// limitVerdict judges the value of an otherwise good run: a Bad action gives
+// the Bad text (a breach text carries the detail, so shown is then empty);
+// Unreadable and Ignore settle the run with res. A Good value passes its
+// detail through as shown.
+func (c *Check) limitVerdict(ev detail.Outcome) (text, shown string, res *health.CheckResult) {
+	switch ev.Action {
+	case detail.Bad:
+		return ev.Reason, "", nil
+	case detail.Unreadable:
+		// A transient Unknown reading: no strike, no fix.
+		return "", "", &health.CheckResult{Readings: []health.Reading{{
+			Key: c.key(), Verdict: health.Unknown, Transient: true,
+			Text: fmt.Sprintf("command %s: %s", c.cfg.Name, ev.Reason),
+		}}}
+	case detail.Ignore:
+		// No reading: the strike count is unchanged.
+		return "", "", &health.CheckResult{}
+	case detail.Good:
+	}
+
+	return "", ev.Detail, nil
 }
 
 // record turns the probe's Bad text ("" for Good) into the reading, counts
-// the strike and takes the fix when it is due.
-func (c *Check) record(ctx context.Context, text string) health.CheckResult {
+// the strike and takes the fix when it is due. shown is the value detail: a
+// Bad text appends it after the reason, a Good reading shows it alone.
+func (c *Check) record(ctx context.Context, text, shown string) health.CheckResult {
 	c.mu.Lock()
 	if text == "" {
 		c.strikes = 0
 		c.mu.Unlock()
 
-		return health.CheckResult{Readings: []health.Reading{{Key: c.key(), Verdict: health.Good}}}
+		good := health.Reading{Key: c.key(), Verdict: health.Good}
+		if shown != "" {
+			good.Text = fmt.Sprintf("command %s: %s", c.cfg.Name, shown)
+		}
+
+		return health.CheckResult{Readings: []health.Reading{good}}
 	}
 	c.strikes++
 	c.mu.Unlock()
+
+	if shown != "" {
+		text += "; " + shown
+	}
 
 	res := health.CheckResult{Readings: []health.Reading{{
 		Key: c.key(), Verdict: health.Bad, Text: fmt.Sprintf("command %s: %s", c.cfg.Name, text),

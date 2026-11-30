@@ -11,7 +11,10 @@
 //
 // An answer inside the status range can also be judged by its body: the first
 // 64 KiB must match expect_body and must not match forbid_body. The body is
-// read only when one of them is set and never appears in a reading.
+// read only when one of them or a value block is set. It never appears in a
+// reading, except the masked value the block extracts: a good reading shows
+// that detail instead of the plain status, a Bad one appends it after its
+// reasons.
 //
 // A refused credential is told from a down app: a 401 or 403 answer, or a
 // redirect to a host matching auth_redirect (the login page of a gateway in
@@ -50,6 +53,7 @@ import (
 
 	"github.com/Toshik1978/tgshd/pkg/health"
 	"github.com/Toshik1978/tgshd/pkg/health/config"
+	"github.com/Toshik1978/tgshd/pkg/health/detail"
 )
 
 const (
@@ -111,6 +115,8 @@ type Options struct {
 	LookupEnv func(key string) (string, bool)
 	// TLSConfig is cloned for the requests; nil selects the system roots.
 	TLSConfig *tls.Config
+	// Masker hides secrets in the value detail; nil masks nothing.
+	Masker *detail.Masker
 }
 
 // Check is one configured HTTP endpoint check.
@@ -137,6 +143,9 @@ type Check struct {
 	// authRedirect is the host pattern of a login page (auth_redirect); empty
 	// when the entry sets none.
 	authRedirect string
+	// value extracts the detail shown in the reading (value block); nil when
+	// the entry sets none.
+	value *detail.Spec
 }
 
 // outcome is the judgement of one aspect of the condition.
@@ -145,6 +154,16 @@ type outcome struct {
 	bad  bool
 	// err is set when the aspect could not be judged.
 	err error
+	// detail is the extracted value text (value block), empty when nothing
+	// was extracted. A Bad reading appends it after the reasons.
+	detail string
+	// ignored marks a value that is not a number under non_numeric: ignore: it
+	// judges nothing, and the condition is left untouched unless another
+	// aspect is bad.
+	ignored bool
+	// unreadable marks a value that is not a number under non_numeric:
+	// unreadable: text is its reason.
+	unreadable bool
 }
 
 // New builds the check for one http entry of the configuration.
@@ -164,9 +183,9 @@ func New(entry config.HTTP, opts Options) (*Check, error) {
 		return nil, fmt.Errorf("http/%s: %w", entry.Name, err)
 	}
 
-	expect, forbid, patErr := compileBodyPatterns(entry)
-	if patErr != nil {
-		return nil, fmt.Errorf("http/%s: %w", entry.Name, patErr)
+	m, mErr := compileMatchers(entry, opts.Masker)
+	if mErr != nil {
+		return nil, fmt.Errorf("http/%s: %w", entry.Name, mErr)
 	}
 
 	timeout := entry.Timeout.Duration()
@@ -195,8 +214,9 @@ func New(entry config.HTTP, opts Options) (*Check, error) {
 		containers: opts.Containers,
 		lookupEnv:  opts.LookupEnv,
 		follow:     entry.FollowRedirects,
-		expect:     expect,
-		forbid:     forbid,
+		expect:     m.expect,
+		forbid:     m.forbid,
+		value:      m.value,
 
 		authCheckerError: entry.AuthRefusal == config.AuthRefusalCheckerError,
 		authRedirect:     entry.AuthRedirect,
@@ -300,13 +320,15 @@ func (c *Check) refusedLogin(host string) outcome {
 }
 
 // judgeBody judges the body of an answer whose status is acceptable. It reads
-// nothing unless expect_body or forbid_body is set, and no body text ever
-// reaches the outcome. A read that fails is classified like a failed request
-// (see failure): a run cancelled by the caller is not judged.
+// nothing unless expect_body, forbid_body or value is set, and the body text
+// reaches the outcome only as the masked value detail. With a detail a good
+// reading shows it in place of the plain status. A read that fails is
+// classified like a failed request (see failure): a run cancelled by the
+// caller is not judged.
 func (c *Check) judgeBody(ctx context.Context, trace *dohTrace, resp *http.Response, within string) outcome {
 	good := outcome{text: fmt.Sprintf("status %d", resp.StatusCode)}
 
-	if c.expect == nil && c.forbid == nil {
+	if c.expect == nil && c.forbid == nil && c.value == nil {
 		return good
 	}
 
@@ -315,15 +337,34 @@ func (c *Check) judgeBody(ctx context.Context, trace *dohTrace, resp *http.Respo
 		return failure(ctx, trace, err, within)
 	}
 
-	if c.expect != nil && !c.expect.Match(body) {
-		return outcome{bad: true, text: good.text + "; body does not match expect_body"}
+	return c.bodyVerdict(good, body, c.evaluate(body))
+}
+
+// matchers are the compiled body judgements of an entry.
+type matchers struct {
+	expect, forbid *regexp.Regexp
+	value          *detail.Spec
+}
+
+// compileMatchers compiles expect_body, forbid_body and the value block. The
+// errors never name the url.
+func compileMatchers(entry config.HTTP, masker *detail.Masker) (matchers, error) {
+	var (
+		m   matchers
+		err error
+	)
+
+	if m.expect, m.forbid, err = compileBodyPatterns(entry); err != nil {
+		return matchers{}, err
 	}
 
-	if c.forbid != nil && c.forbid.Match(body) {
-		return outcome{bad: true, text: good.text + "; body matches forbid_body"}
+	if entry.Value != nil {
+		if m.value, err = detail.New(entry.Value.DetailConfig(), masker); err != nil {
+			return matchers{}, fmt.Errorf("value: %w", err)
+		}
 	}
 
-	return good
+	return m, nil
 }
 
 // compileBodyPatterns compiles expect_body and forbid_body. The config loader
@@ -426,34 +467,64 @@ func (c *Check) checkRedirect(req *http.Request, via []*http.Request) error {
 
 // result merges the aspects into the single condition: any Bad aspect makes
 // it Bad (with Err for aspects that could not be judged, a partial failure);
-// otherwise an unjudged aspect omits the condition; otherwise it is Good.
+// otherwise a value that is not a number under non_numeric: unreadable makes a
+// transient Unknown reading; otherwise an unjudged aspect (or a non-number
+// under non_numeric: ignore) omits the condition; otherwise it is Good.
 func (c *Check) result(parts ...outcome) health.CheckResult {
-	var (
-		bad, good []string
-		errs      []error
-	)
-
-	for _, p := range parts {
-		switch {
-		case p.err != nil:
-			errs = append(errs, p.err)
-		case p.bad:
-			bad = append(bad, p.text)
-		case p.text != "":
-			good = append(good, p.text)
-		}
-	}
-
-	res := health.CheckResult{Err: errors.Join(errs...)}
+	m := merge(parts)
+	res := health.CheckResult{Err: errors.Join(m.errs...)}
 
 	switch {
-	case len(bad) > 0:
-		res.Readings = []health.Reading{c.reading(health.Bad, bad)}
-	case res.Err == nil:
-		res.Readings = []health.Reading{c.reading(health.Good, good)}
+	case len(m.bad) > 0:
+		if m.shown != "" {
+			m.bad = append(m.bad, m.shown)
+		}
+
+		res.Readings = []health.Reading{c.reading(health.Bad, m.bad)}
+	case len(m.unread) > 0:
+		// Transient: the runner reports it as the checker error
+		// http/<name>/unreadable once it has lasted the check's threshold.
+		rd := c.reading(health.Unknown, m.unread)
+		rd.Transient = true
+		res.Readings = []health.Reading{rd}
+	case res.Err == nil && !m.ignored:
+		res.Readings = []health.Reading{c.reading(health.Good, m.good)}
 	}
 
 	return res
+}
+
+// merged is the aspects of a condition sorted by what they say.
+type merged struct {
+	bad, good, unread []string
+	errs              []error
+	shown             string
+	ignored           bool
+}
+
+func merge(parts []outcome) merged {
+	var m merged
+
+	for _, p := range parts {
+		if p.detail != "" {
+			m.shown = p.detail
+		}
+
+		switch {
+		case p.err != nil:
+			m.errs = append(m.errs, p.err)
+		case p.ignored:
+			m.ignored = true
+		case p.unreadable:
+			m.unread = append(m.unread, p.text)
+		case p.bad:
+			m.bad = append(m.bad, p.text)
+		case p.text != "":
+			m.good = append(m.good, p.text)
+		}
+	}
+
+	return m
 }
 
 // reading names the entry first ("http <name>: …"), like the command and

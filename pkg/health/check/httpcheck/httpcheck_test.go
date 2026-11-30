@@ -26,6 +26,7 @@ import (
 	"github.com/Toshik1978/tgshd/pkg/health"
 	"github.com/Toshik1978/tgshd/pkg/health/check/httpcheck"
 	"github.com/Toshik1978/tgshd/pkg/health/config"
+	"github.com/Toshik1978/tgshd/pkg/health/detail"
 )
 
 // The production DoH resolver must satisfy the check's resolver interface.
@@ -1900,4 +1901,312 @@ func TestAuthRedirect(t *testing.T) {
 			}
 		})
 	}
+}
+
+func valueEntry(rawURL, path string) config.HTTP {
+	e := entry(rawURL)
+	e.Value = &config.Value{Path: path, Format: "{} jobs queued"}
+
+	return e
+}
+
+func TestValueDetail(t *testing.T) {
+	t.Parallel()
+
+	const body = `{"state":"61.2","note":"hello"}`
+
+	t.Run("good reading shows the detail instead of the status", func(t *testing.T) {
+		t.Parallel()
+
+		srv := newHTTPServer(t, bodyHandler(200, body))
+		r := only(t, mustNew(t, valueEntry(srv.URL, ".state"), httpcheck.Options{}).Run(t.Context()))
+
+		if r.Verdict != health.Good || r.Text != "http web-app: 61.2 jobs queued" {
+			t.Fatalf("reading = %v %q", r.Verdict, r.Text)
+		}
+	})
+
+	t.Run("value alone reads the body", func(t *testing.T) {
+		t.Parallel()
+
+		srv := newHTTPServer(t, bodyHandler(200, body))
+		e := valueEntry(srv.URL, ".state")
+		e.ExpectBody = ""
+		e.ForbidBody = ""
+
+		wantVerdict(t, mustNew(t, e, httpcheck.Options{}).Run(t.Context()), health.Good, "61.2 jobs queued")
+	})
+
+	t.Run("bad body keeps its reason and appends the detail", func(t *testing.T) {
+		t.Parallel()
+
+		srv := newHTTPServer(t, bodyHandler(200, body))
+		e := valueEntry(srv.URL, ".state")
+		e.ExpectBody = "nomatch"
+
+		r := wantVerdict(t, mustNew(t, e, httpcheck.Options{}).Run(t.Context()), health.Bad, "")
+		if want := "http web-app: status 200; body does not match expect_body; 61.2 jobs queued"; r.Text != want {
+			t.Fatalf("text = %q, want %q", r.Text, want)
+		}
+
+		e.ExpectBody = ""
+		e.ForbidBody = "hello"
+
+		r = wantVerdict(t, mustNew(t, e, httpcheck.Options{}).Run(t.Context()), health.Bad, "")
+		if want := "http web-app: status 200; body matches forbid_body; 61.2 jobs queued"; r.Text != want {
+			t.Fatalf("text = %q, want %q", r.Text, want)
+		}
+	})
+
+	t.Run("bad container keeps its reason and appends the detail", func(t *testing.T) {
+		t.Parallel()
+
+		srv := newHTTPServer(t, bodyHandler(200, body))
+		e := valueEntry(srv.URL, ".state")
+		e.Container = "app"
+
+		res := mustNew(t, e, httpcheck.Options{Containers: &fakeContainers{}}).Run(t.Context())
+		r := wantVerdict(t, res, health.Bad, "")
+
+		if want := "http web-app: container app is not healthy; 61.2 jobs queued"; r.Text != want {
+			t.Fatalf("text = %q, want %q", r.Text, want)
+		}
+	})
+
+	t.Run("good with a healthy container keeps both", func(t *testing.T) {
+		t.Parallel()
+
+		srv := newHTTPServer(t, bodyHandler(200, body))
+		e := valueEntry(srv.URL, ".state")
+		e.Container = "app"
+
+		res := mustNew(t, e, httpcheck.Options{Containers: &fakeContainers{healthy: true}}).Run(t.Context())
+		if r := only(t, res); r.Text != "http web-app: 61.2 jobs queued; container app is healthy" {
+			t.Fatalf("text = %q", r.Text)
+		}
+	})
+
+	t.Run("out of range status keeps today's text and reads no body", func(t *testing.T) {
+		t.Parallel()
+
+		srv := newHTTPServer(t, bodyHandler(503, body))
+		r := only(t, mustNew(t, valueEntry(srv.URL, ".state"), httpcheck.Options{}).Run(t.Context()))
+
+		if want := "http web-app: status 503, expected 200-399"; r.Verdict != health.Bad || r.Text != want {
+			t.Fatalf("reading = %v %q, want %q", r.Verdict, r.Text, want)
+		}
+	})
+
+	t.Run("value not found gives today's text", func(t *testing.T) {
+		t.Parallel()
+
+		srv := newHTTPServer(t, bodyHandler(200, body))
+		r := only(t, mustNew(t, valueEntry(srv.URL, ".missing"), httpcheck.Options{}).Run(t.Context()))
+
+		if r.Verdict != health.Good || r.Text != "http web-app: status 200" {
+			t.Fatalf("reading = %v %q", r.Verdict, r.Text)
+		}
+	})
+
+	t.Run("secret is masked", func(t *testing.T) {
+		t.Parallel()
+
+		srv := newHTTPServer(t, bodyHandler(200, `{"state":"`+secret+`"}`))
+		opts := httpcheck.Options{Masker: detail.NewMasker([]string{secret})}
+		r := only(t, mustNew(t, valueEntry(srv.URL, ".state"), opts).Run(t.Context()))
+
+		if strings.Contains(r.Text, secret) || !strings.Contains(r.Text, "***") {
+			t.Fatalf("text = %q, want the secret masked", r.Text)
+		}
+	})
+
+	t.Run("secret in a captured value is masked", func(t *testing.T) {
+		t.Parallel()
+
+		srv := newHTTPServer(t, bodyHandler(200, "state: "+secret+" ok"))
+		e := valueEntry(srv.URL, "")
+		e.Value.Capture = `state: (\S+) ok`
+		opts := httpcheck.Options{Masker: detail.NewMasker([]string{secret})}
+		r := only(t, mustNew(t, e, opts).Run(t.Context()))
+
+		if strings.Contains(r.Text, secret) || !strings.Contains(r.Text, "***") {
+			t.Fatalf("text = %q, want the secret masked", r.Text)
+		}
+	})
+
+	t.Run("no value block is byte-identical", func(t *testing.T) {
+		t.Parallel()
+
+		srv := newHTTPServer(t, bodyHandler(200, body))
+		e := entry(srv.URL)
+		e.ExpectBody = "nomatch"
+
+		r := only(t, mustNew(t, e, httpcheck.Options{}).Run(t.Context()))
+		if want := "http web-app: status 200; body does not match expect_body"; r.Text != want {
+			t.Fatalf("text = %q, want %q", r.Text, want)
+		}
+
+		plain := only(t, mustNew(t, entry(srv.URL), httpcheck.Options{}).Run(t.Context()))
+		if plain.Text != "http web-app: status 200" {
+			t.Fatalf("text = %q", plain.Text)
+		}
+	})
+
+	t.Run("a bad block is a wrapped error without the url", func(t *testing.T) {
+		t.Parallel()
+
+		e := valueEntry("http://example.org/?token="+secret, "")
+		e.Value.Capture = ""
+
+		_, err := httpcheck.New(e, httpcheck.Options{LookupEnv: noEnv})
+		if err == nil || !strings.Contains(err.Error(), "http/web-app: ") || strings.Contains(err.Error(), secret) {
+			t.Fatalf("err = %v", err)
+		}
+	})
+}
+
+func limitEntry(rawURL string, above, below *float64, policy config.NonNumeric) config.HTTP {
+	e := valueEntry(rawURL, ".state")
+	e.Value.Above, e.Value.Below, e.Value.NonNumeric = above, below, policy
+
+	return e
+}
+
+func TestValueLimits(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		body    string
+		above   *float64
+		below   *float64
+		policy  config.NonNumeric
+		verdict health.Verdict
+		text    string
+	}{
+		{"in range", `{"state":"61.2"}`, new(75.0), nil, "", health.Good, "http web-app: 61.2 jobs queued"},
+		{"above", `{"state":"78.4"}`, new(75.0), nil, "", health.Bad, "http web-app: 78.4 jobs queued (above 75)"},
+		{"below", `{"state":"4"}`, nil, new(10.0), "", health.Bad, "http web-app: 4 jobs queued (below 10)"},
+		{"equal to above is good", `{"state":"75"}`, new(75.0), nil, "", health.Good, "http web-app: 75 jobs queued"},
+		{"equal to below is good", `{"state":"10"}`, nil, new(10.0), "", health.Good, "http web-app: 10 jobs queued"},
+		{
+			"problem", `{"state":"unavailable"}`, new(75.0), nil, config.NonNumericProblem, health.Bad,
+			`http web-app: value "unavailable" is not a number`,
+		},
+		{
+			"missing value is a problem too", `{"other":1}`, new(75.0), nil, config.NonNumericProblem, health.Bad,
+			`http web-app: value not found`,
+		},
+		{
+			"unreadable", `{"state":"unavailable"}`, new(75.0), nil, config.NonNumericUnreadable, health.Unknown,
+			`http web-app: value "unavailable" is not a number`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			srv := newHTTPServer(t, bodyHandler(200, tt.body))
+			r := only(
+				t,
+				mustNew(t, limitEntry(srv.URL, tt.above, tt.below, tt.policy), httpcheck.Options{}).Run(t.Context()),
+			)
+
+			if r.Verdict != tt.verdict || r.Text != tt.text {
+				t.Fatalf("reading = %v %q, want %v %q", r.Verdict, r.Text, tt.verdict, tt.text)
+			}
+
+			if wantTransient := tt.verdict == health.Unknown; r.Transient != wantTransient {
+				t.Fatalf("Transient = %v, want %v", r.Transient, wantTransient)
+			}
+		})
+	}
+
+	t.Run("ignore alone judges nothing", func(t *testing.T) {
+		t.Parallel()
+
+		srv := newHTTPServer(t, bodyHandler(200, `{"state":"unavailable"}`))
+		res := mustNew(
+			t,
+			limitEntry(srv.URL, new(75.0), nil, config.NonNumericIgnore),
+			httpcheck.Options{},
+		).Run(t.Context())
+
+		if len(res.Readings) != 0 || res.Err != nil {
+			t.Fatalf("result = %+v, want no reading and no error", res)
+		}
+	})
+
+	t.Run("ignore is the default policy", func(t *testing.T) {
+		t.Parallel()
+
+		srv := newHTTPServer(t, bodyHandler(200, `{"state":"unavailable"}`))
+		res := mustNew(t, limitEntry(srv.URL, new(75.0), nil, ""), httpcheck.Options{}).Run(t.Context())
+
+		if len(res.Readings) != 0 || res.Err != nil {
+			t.Fatalf("result = %+v, want no reading and no error", res)
+		}
+	})
+
+	t.Run("ignore with another bad aspect keeps it bad", func(t *testing.T) {
+		t.Parallel()
+
+		srv := newHTTPServer(t, bodyHandler(200, `{"state":"unavailable"}`))
+		e := limitEntry(srv.URL, new(75.0), nil, config.NonNumericIgnore)
+		e.Container = "app"
+
+		res := mustNew(t, e, httpcheck.Options{Containers: &fakeContainers{}}).Run(t.Context())
+		if r := wantVerdict(t, res, health.Bad, ""); r.Text != "http web-app: container app is not healthy" {
+			t.Fatalf("text = %q", r.Text)
+		}
+	})
+
+	t.Run("unreadable with another bad aspect keeps it bad", func(t *testing.T) {
+		t.Parallel()
+
+		srv := newHTTPServer(t, bodyHandler(200, `{"state":"unavailable"}`))
+		e := limitEntry(srv.URL, new(75.0), nil, config.NonNumericUnreadable)
+		e.Container = "app"
+
+		res := mustNew(t, e, httpcheck.Options{Containers: &fakeContainers{}}).Run(t.Context())
+		if r := wantVerdict(t, res, health.Bad, ""); r.Transient {
+			t.Fatalf("reading = %+v, want a plain Bad", r)
+		}
+	})
+
+	t.Run("breach joins a failed expect_body", func(t *testing.T) {
+		t.Parallel()
+
+		srv := newHTTPServer(t, bodyHandler(200, `{"state":"78.4"}`))
+		e := limitEntry(srv.URL, new(75.0), nil, "")
+		e.ExpectBody = "nomatch"
+
+		r := only(t, mustNew(t, e, httpcheck.Options{}).Run(t.Context()))
+		if want := "http web-app: status 200; body does not match expect_body; 78.4 jobs queued (above 75)"; r.Text != want {
+			t.Fatalf("text = %q, want %q", r.Text, want)
+		}
+	})
+
+	t.Run("status out of range reads no body even with a breaching body", func(t *testing.T) {
+		t.Parallel()
+
+		srv := newHTTPServer(t, bodyHandler(503, `{"state":"99"}`))
+		r := only(t, mustNew(t, limitEntry(srv.URL, new(75.0), nil, ""), httpcheck.Options{}).Run(t.Context()))
+
+		if want := "http web-app: status 503, expected 200-399"; r.Verdict != health.Bad || r.Text != want {
+			t.Fatalf("reading = %v %q, want %q", r.Verdict, r.Text, want)
+		}
+	})
+
+	t.Run("without limits a non-number is shown as before", func(t *testing.T) {
+		t.Parallel()
+
+		srv := newHTTPServer(t, bodyHandler(200, `{"state":"unavailable"}`))
+		r := only(t, mustNew(t, valueEntry(srv.URL, ".state"), httpcheck.Options{}).Run(t.Context()))
+
+		if r.Verdict != health.Good || r.Text != "http web-app: unavailable jobs queued" {
+			t.Fatalf("reading = %v %q", r.Verdict, r.Text)
+		}
+	})
 }

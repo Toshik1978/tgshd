@@ -3,6 +3,7 @@ package command
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os/exec"
 	"strings"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/Toshik1978/tgshd/pkg/health"
 	"github.com/Toshik1978/tgshd/pkg/health/config"
+	"github.com/Toshik1978/tgshd/pkg/health/detail"
 )
 
 type call struct {
@@ -681,5 +683,360 @@ func TestInvalidOutputPatternIsCheckerError(t *testing.T) {
 		if res.Err == nil || len(res.Readings) != 0 || len(r.calls) != 0 {
 			t.Fatalf("res = %+v, calls = %d", res, len(r.calls))
 		}
+	}
+}
+
+func valueCfg(capture, format string) config.Command {
+	cfg := base()
+	cfg.Value = &config.Value{Capture: capture, Format: format}
+
+	return cfg
+}
+
+func runValue(t *testing.T, cfg config.Command, r *fakeRunner, opts ...Option) health.Reading {
+	t.Helper()
+	ck := New(cfg, r, nil, (&clock{epochTime()}).now, nil, opts...)
+	res := ck.Run(context.Background())
+	if res.Err != nil || len(res.Readings) != 1 {
+		t.Fatalf("result = %+v", res)
+	}
+
+	return res.Readings[0]
+}
+
+func TestValueDetailInTexts(t *testing.T) {
+	cfg := valueCfg(`no answer within (\d+s) from (\S+)`, "no answer within {1} from {2}")
+	out := "job-probe: no answer within 15s from worker\n"
+	tests := []struct {
+		name  string
+		probe func(context.Context) (int, error)
+		out   string
+		want  health.Verdict
+		text  string
+	}{
+		{
+			"non-zero exit", exit(1), out, health.Bad,
+			"command port-guard: probe exited with status 1; no answer within 15s from worker",
+		},
+		{
+			"zero exit", exit(0), out, health.Good,
+			"command port-guard: no answer within 15s from worker",
+		},
+		{"capture not found, bad", exit(1), "fine", health.Bad, "command port-guard: probe exited with status 1"},
+		{"capture not found, good", exit(0), "fine", health.Good, ""},
+		{
+			"timeout shows no detail", func(context.Context) (int, error) { return -1, context.DeadlineExceeded }, out,
+			health.Bad, "command port-guard: probe timed out after 1m0s",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := runValue(t, cfg, &fakeRunner{probe: tt.probe, out: tt.out})
+			if r.Verdict != tt.want || r.Text != tt.text {
+				t.Fatalf("reading = %+v, want %v %q", r, tt.want, tt.text)
+			}
+		})
+	}
+}
+
+func TestValueDetailUnreadableTimeoutHasNone(t *testing.T) {
+	cfg := valueCfg(`(\d+)`, "")
+	cfg.TimeoutVerdict = config.TimeoutUnreadable
+	r := runValue(t, cfg, &fakeRunner{
+		probe: func(context.Context) (int, error) { return -1, context.DeadlineExceeded }, out: "42",
+	})
+	if r.Verdict != health.Unknown || r.Text != "command port-guard: probe timed out after 1m0s" {
+		t.Fatalf("reading = %+v", r)
+	}
+}
+
+func TestValueDetailIsMasked(t *testing.T) {
+	cfg := valueCfg(`token=(\S+)`, "")
+	m := detail.NewMasker([]string{"s3cr3t-token"})
+	r := runValue(t, cfg, &fakeRunner{probe: exit(1), out: "token=s3cr3t-token"}, WithMasker(m))
+	prefix := "command port-guard: probe exited with status 1; "
+	if strings.Contains(r.Text, "s3cr3t-token") || !strings.HasPrefix(r.Text, prefix) {
+		t.Fatalf("text = %q", r.Text)
+	}
+}
+
+func TestValueDetailOnForbidAndExpect(t *testing.T) {
+	cfg := valueCfg(`n=(\d+)`, "n is {1}")
+	cfg.ForbidOutput = "bad"
+	r := runValue(t, cfg, &fakeRunner{probe: exit(0), out: "bad n=7"})
+	if want := "command port-guard: output matched forbid_output; n is 7"; r.Text != want {
+		t.Fatalf("text = %q, want %q", r.Text, want)
+	}
+}
+
+// TestValueBreachOnForbidAndExpect: a failed pattern stands, and a value
+// that also breaks a limit names the limit, as the http check does.
+func TestValueBreachOnForbidAndExpect(t *testing.T) {
+	forbid := limitCfg(new(500.0), nil, "")
+	forbid.ForbidOutput = "degraded"
+	expect := limitCfg(nil, new(10.0), "")
+	expect.ExpectOutput = "healthy"
+
+	tests := []struct {
+		name string
+		cfg  config.Command
+		out  string
+		text string
+	}{
+		{
+			"forbid",
+			forbid,
+			"degraded temp 812",
+			"command port-guard: output matched forbid_output; temp 812 C (above 500)",
+		},
+		{"expect", expect, "temp 3", "command port-guard: output did not match expect_output; temp 3 C (below 10)"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := runValue(t, tt.cfg, &fakeRunner{probe: exit(0), out: tt.out})
+			if r.Verdict != health.Bad || r.Text != tt.text {
+				t.Fatalf("reading = %+v, want bad %q", r, tt.text)
+			}
+		})
+	}
+}
+
+func TestNoValueBlockTextsUnchanged(t *testing.T) {
+	r := runValue(t, base(), &fakeRunner{probe: exit(1), out: "n=7"})
+	if r.Text != "command port-guard: probe exited with status 1" {
+		t.Fatalf("text = %q", r.Text)
+	}
+	if g := runValue(t, base(), &fakeRunner{probe: exit(0), out: "n=7"}); g.Text != "" {
+		t.Fatalf("good text = %q", g.Text)
+	}
+}
+
+func TestBadValueConfigIsCheckerError(t *testing.T) {
+	cfg := valueCfg(`(`, "")
+	res := New(cfg, &fakeRunner{probe: exit(0)}, nil, (&clock{epochTime()}).now, nil).Run(context.Background())
+	if res.Err == nil || len(res.Readings) != 0 {
+		t.Fatalf("result = %+v", res)
+	}
+}
+
+func TestResolvedTextCarriesRecoveringDetail(t *testing.T) {
+	cfg := valueCfg(`temp (\d+)`, "temp {1} C")
+	now := epochTime()
+	eng := health.NewEngine()
+	apply := func(code int, out string) []health.Alert {
+		res := New(cfg, &fakeRunner{probe: exit(code), out: out}, nil, func() time.Time { return now }, nil).
+			Run(context.Background())
+		a := eng.Apply(now, "command", time.Minute, 0, res.Readings)
+		now = now.Add(time.Minute)
+
+		return a
+	}
+	if a := apply(1, "temp 91"); len(a) != 1 || a[0].Kind != health.AlertProblem ||
+		a[0].Text != "command port-guard: probe exited with status 1; temp 91 C" {
+		t.Fatalf("problem = %+v", a)
+	}
+	a := apply(0, "temp 60")
+	if len(a) != 1 || a[0].Kind != health.AlertResolved || a[0].Text != "command port-guard: temp 60 C" {
+		t.Fatalf("resolved = %+v", a)
+	}
+}
+
+func limitCfg(above, below *float64, policy config.NonNumeric) config.Command {
+	cfg := valueCfg(`temp (\S+)`, "temp {1} C")
+	cfg.Value.Above, cfg.Value.Below, cfg.Value.NonNumeric = above, below, policy
+
+	return cfg
+}
+
+func strikesOf(t *testing.T, ck *Check) int {
+	t.Helper()
+	var s struct {
+		Strikes int `json:"strikes"`
+	}
+	data, _ := ck.Export()
+	if err := json.Unmarshal(data, &s); err != nil {
+		t.Fatal(err)
+	}
+
+	return s.Strikes
+}
+
+func TestValueLimitVerdicts(t *testing.T) {
+	tests := []struct {
+		name    string
+		cfg     config.Command
+		probe   func(context.Context) (int, error)
+		out     string
+		verdict health.Verdict
+		text    string
+		strikes int
+	}{
+		{
+			"in range",
+			limitCfg(new(75.0), new(10.0), ""),
+			exit(0),
+			"temp 60",
+			health.Good,
+			"command port-guard: temp 60 C",
+			0,
+		},
+		{
+			"equal above is good",
+			limitCfg(new(75.0), nil, ""),
+			exit(0),
+			"temp 75",
+			health.Good,
+			"command port-guard: temp 75 C",
+			0,
+		},
+		{
+			"equal below is good",
+			limitCfg(nil, new(10.0), ""),
+			exit(0),
+			"temp 10",
+			health.Good,
+			"command port-guard: temp 10 C",
+			0,
+		},
+		{
+			"above",
+			limitCfg(new(75.0), nil, ""),
+			exit(0),
+			"temp 91",
+			health.Bad,
+			"command port-guard: temp 91 C (above 75)",
+			1,
+		},
+		{
+			"below",
+			limitCfg(nil, new(10.0), ""),
+			exit(0),
+			"temp 3",
+			health.Bad,
+			"command port-guard: temp 3 C (below 10)",
+			1,
+		},
+		{
+			"problem", limitCfg(new(75.0), nil, config.NonNumericProblem), exit(0), "temp hot", health.Bad,
+			`command port-guard: value "hot" is not a number`, 1,
+		},
+		{
+			"problem on a missing value",
+			limitCfg(new(75.0), nil, config.NonNumericProblem),
+			exit(0),
+			"nothing",
+			health.Bad,
+			`command port-guard: value not found`,
+			1,
+		},
+		{
+			"unreadable on a missing value",
+			limitCfg(new(75.0), nil, config.NonNumericUnreadable),
+			exit(0),
+			"nothing",
+			health.Unknown,
+			`command port-guard: value not found`,
+			0,
+		},
+		{
+			"exit stands over a breach and names the limit", limitCfg(new(75.0), nil, ""), exit(1), "temp 91",
+			health.Bad, "command port-guard: probe exited with status 1; temp 91 C (above 75)", 1,
+		},
+		{
+			"exit stands over a problem value", limitCfg(new(75.0), nil, config.NonNumericProblem), exit(1),
+			"temp hot", health.Bad, `command port-guard: probe exited with status 1; value "hot" is not a number`, 1,
+		},
+		{
+			"exit stands over an in-range value", limitCfg(new(75.0), nil, ""), exit(1), "temp 60", health.Bad,
+			"command port-guard: probe exited with status 1; temp 60 C", 1,
+		},
+		{
+			"exit stands over ignore", limitCfg(new(75.0), nil, ""), exit(1), "temp hot", health.Bad,
+			"command port-guard: probe exited with status 1; temp hot C", 1,
+		},
+		{
+			"exit stands over unreadable",
+			limitCfg(new(75.0), nil, config.NonNumericUnreadable),
+			exit(1),
+			"temp hot",
+			health.Bad,
+			"command port-guard: probe exited with status 1; temp hot C",
+			1,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ck := New(tt.cfg, &fakeRunner{probe: tt.probe, out: tt.out}, nil, (&clock{epochTime()}).now, nil)
+			res := ck.Run(context.Background())
+			if res.Err != nil || len(res.Readings) != 1 {
+				t.Fatalf("result = %+v", res)
+			}
+			if got := res.Readings[0]; got.Verdict != tt.verdict || got.Text != tt.text ||
+				got.Key != "command/port-guard" {
+				t.Fatalf("reading = %+v", got)
+			}
+			if s := strikesOf(t, ck); s != tt.strikes {
+				t.Fatalf("strikes = %d, want %d", s, tt.strikes)
+			}
+		})
+	}
+}
+
+func TestValueUnreadableOnGoodRun(t *testing.T) {
+	cfg := limitCfg(new(75.0), nil, config.NonNumericUnreadable)
+	fix := config.Fix{After: 1, RestartContainer: "w", MaxPerHour: 3}
+	cfg.Fix = &fix
+	r := &fakeRunner{probe: exit(1), out: "temp 1"}
+	ck := newCheck(cfg, r, nil, &clock{epochTime()})
+	ck.Run(context.Background()) // one strike
+	ck.TakeFixes()
+
+	r.probe, r.out = exit(0), "temp hot"
+	res := ck.Run(context.Background())
+	if res.Err != nil || len(res.Readings) != 1 {
+		t.Fatalf("result = %+v", res)
+	}
+	got := res.Readings[0]
+	if got.Verdict != health.Unknown || !got.Transient || got.Key != "command/port-guard" ||
+		got.Text != `command port-guard: value "hot" is not a number` {
+		t.Fatalf("reading = %+v", got)
+	}
+	if s := strikesOf(t, ck); s != 1 {
+		t.Fatalf("strikes = %d, want 1", s)
+	}
+	if len(ck.TakeFixes()) != 0 {
+		t.Fatal("fix ran on an unreadable value")
+	}
+}
+
+func TestValueIgnoreOnGoodRunLeavesCondition(t *testing.T) {
+	for _, policy := range []config.NonNumeric{config.NonNumericIgnore, ""} {
+		r := &fakeRunner{probe: exit(1), out: "temp 1"}
+		ck := newCheck(limitCfg(new(75.0), nil, policy), r, nil, &clock{epochTime()})
+		ck.Run(context.Background()) // one strike
+		r.probe, r.out = exit(0), "temp hot"
+
+		res := ck.Run(context.Background())
+		if res.Err != nil || len(res.Readings) != 0 {
+			t.Fatalf("%q: result = %+v", policy, res)
+		}
+		if s := strikesOf(t, ck); s != 1 {
+			t.Fatalf("%q: strikes = %d, want 1", policy, s)
+		}
+	}
+}
+
+func TestValueBreachCountsStrikeAndFix(t *testing.T) {
+	cfg := limitCfg(new(75.0), nil, "")
+	cfg.Fix = &config.Fix{After: 2, RestartContainer: "worker", MaxPerHour: 3}
+	d := &fakeDocker{started: epochTime().Add(-time.Hour)}
+	ck := newCheck(cfg, &fakeRunner{probe: exit(0), out: "temp 91"}, d, &clock{epochTime()})
+	ck.Run(context.Background())
+	if len(d.restarts) != 0 {
+		t.Fatal("fix ran before its strikes")
+	}
+	ck.Run(context.Background())
+	if len(d.restarts) != 1 {
+		t.Fatalf("two breaches did not take the fix: %v", d.restarts)
 	}
 }
