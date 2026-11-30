@@ -69,7 +69,12 @@ func TestEngineKeepsOneProblemWhileTheTopConsumerChanges(t *testing.T) {
 	t0 := time.Date(2026, 10, 2, 1, 10, 0, 0, time.UTC)
 
 	apply := func(at time.Time) []health.Alert {
-		return eng.Apply(at, "memory", 30*time.Second, 0, chk.Run(context.Background()).Readings)
+		return eng.Apply(
+			at,
+			"memory",
+			health.Timing{Interval: 30 * time.Second},
+			chk.Run(context.Background()).Readings,
+		)
 	}
 
 	first := apply(t0)

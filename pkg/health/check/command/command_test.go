@@ -826,7 +826,7 @@ func TestResolvedTextCarriesRecoveringDetail(t *testing.T) {
 	apply := func(code int, out string) []health.Alert {
 		res := New(cfg, &fakeRunner{probe: exit(code), out: out}, nil, func() time.Time { return now }, nil).
 			Run(context.Background())
-		a := eng.Apply(now, "command", time.Minute, 0, res.Readings)
+		a := eng.Apply(now, "command", health.Timing{Interval: time.Minute}, res.Readings)
 		now = now.Add(time.Minute)
 
 		return a

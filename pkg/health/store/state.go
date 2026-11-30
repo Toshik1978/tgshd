@@ -315,10 +315,11 @@ func writeConditions(ctx context.Context, tx *sql.Tx, conds []health.Condition) 
 	for i := range conds {
 		c := &conds[i]
 		_, err := tx.ExecContext(ctx, `INSERT INTO conditions
-			(key, check_name, streak_start, bad_for_s, last_reading_at, last_text, open, opened_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			(key, check_name, streak_start, bad_for_s, last_reading_at, last_text, open, opened_at, good_since)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			c.Key, c.Check, nullUnix(c.StreakStart), int64(c.BadFor/time.Second),
-			nullUnix(c.LastReadingAt), c.LastText, c.Open, nullUnix(c.OpenedAt))
+			nullUnix(c.LastReadingAt), c.LastText, c.Open, nullUnix(c.OpenedAt),
+			nullUnix(c.GoodSince))
 		if err != nil {
 			return fmt.Errorf("write condition %q: %w", c.Key, err)
 		}
@@ -429,7 +430,7 @@ func writeSamples(ctx context.Context, tx *sql.Tx, samples []SampleRow) error {
 
 func (s *Store) loadConditions(ctx context.Context) ([]health.Condition, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT key, check_name, streak_start, bad_for_s,
-		last_reading_at, last_text, open, opened_at FROM conditions ORDER BY key`)
+		last_reading_at, last_text, open, opened_at, good_since FROM conditions ORDER BY key`)
 	if err != nil {
 		return nil, fmt.Errorf("load conditions: %w", err)
 	}
@@ -438,13 +439,15 @@ func (s *Store) loadConditions(ctx context.Context) ([]health.Condition, error) 
 	var out []health.Condition
 	for rows.Next() {
 		var c health.Condition
-		var streak, last, opened sql.NullInt64
+		var streak, last, opened, good sql.NullInt64
 		var badFor int64
-		if err := rows.Scan(&c.Key, &c.Check, &streak, &badFor, &last, &c.LastText, &c.Open, &opened); err != nil {
+		err := rows.Scan(&c.Key, &c.Check, &streak, &badFor, &last, &c.LastText, &c.Open, &opened, &good)
+		if err != nil {
 			return nil, fmt.Errorf("scan condition: %w", err)
 		}
 		c.BadFor = time.Duration(badFor) * time.Second
 		c.StreakStart, c.LastReadingAt, c.OpenedAt = fromNull(streak), fromNull(last), fromNull(opened)
+		c.GoodSince = fromNull(good)
 		out = append(out, c)
 	}
 	if err := rows.Err(); err != nil {

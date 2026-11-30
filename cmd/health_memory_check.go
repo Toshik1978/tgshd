@@ -54,7 +54,8 @@ func buildMemoryCheck(
 	})
 	names := &nameRefresher{names: src.sampler.names, lister: lister, log: logger, who: "Memory check"}
 	common := hcfg.Common{
-		Interval: m.Interval, Threshold: m.Threshold, Mode: m.Mode, PauseInQuietWindows: m.PauseInQuietWindows,
+		Interval: m.Interval, Threshold: m.Threshold, ResolveAfter: m.ResolveAfter, Mode: m.Mode,
+		PauseInQuietWindows: m.PauseInQuietWindows,
 	}
 	run := func(ctx context.Context) health.CheckResult {
 		names.refresh(ctx)

@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"reflect"
@@ -32,7 +33,7 @@ func sampleState() State {
 			{
 				Key: "disks/TEST0000000001/wear", Check: "disks", StreakStart: ts(1000),
 				BadFor: 90 * time.Second, LastReadingAt: ts(1090), LastText: "wear high",
-				Open: true, OpenedAt: ts(1090),
+				Open: true, OpenedAt: ts(1090), GoodSince: ts(1200),
 			},
 			{Key: "http/example", Check: "http"},
 		},
@@ -553,5 +554,39 @@ func TestLoadQueueUnknownRoute(t *testing.T) {
 	}
 	if _, err = s.Load(ctx); err == nil {
 		t.Fatal("Load accepted an unknown route")
+	}
+}
+
+// TestGoodSinceStoredNullWhenZero: a zero GoodSince is stored as NULL and a
+// waiting one as unix seconds.
+func TestGoodSinceStoredNullWhenZero(t *testing.T) {
+	s := openTemp(t)
+	ctx := context.Background()
+	st := State{Conditions: []health.Condition{
+		{Key: "a", Check: "c", Open: true},
+		{Key: "b", Check: "c", Open: true, GoodSince: ts(1234)},
+	}}
+	if err := s.Checkpoint(ctx, st, nil, nil); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	var a, b sql.NullInt64
+	if err := s.db.QueryRowContext(ctx, `SELECT good_since FROM conditions WHERE key='a'`).Scan(&a); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.QueryRowContext(ctx, `SELECT good_since FROM conditions WHERE key='b'`).Scan(&b); err != nil {
+		t.Fatal(err)
+	}
+	if a.Valid {
+		t.Errorf("zero GoodSince stored as %d, want NULL", a.Int64)
+	}
+	if !b.Valid || b.Int64 != 1234 {
+		t.Errorf("waiting GoodSince stored as %+v, want 1234", b)
+	}
+	got, err := s.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.Conditions[0].GoodSince.IsZero() || !got.Conditions[1].GoodSince.Equal(ts(1234)) {
+		t.Errorf("loaded %+v", got.Conditions)
 	}
 }

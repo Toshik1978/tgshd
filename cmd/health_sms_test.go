@@ -301,6 +301,20 @@ func TestBuildModemProbeCheckBadTimeIsAStartError(t *testing.T) {
 	}
 }
 
+func TestBuildModemProbeCheckPassesResolveAfter(t *testing.T) {
+	t.Parallel()
+
+	mp := testModemProbeConfig()
+	mp.ResolveAfter = hcfg.Duration(15 * time.Minute)
+	set, _ := buildModemProbeCheck(mp, &fakeSMS{}, lookupPhone, time.Now)
+	if len(set.Checks) != 1 {
+		t.Fatalf("checks = %d, errors = %+v", len(set.Checks), set.Errors)
+	}
+	if got := set.Checks[0].ResolveAfter; got != 15*time.Minute {
+		t.Fatalf("ResolveAfter = %v, want 15m", got)
+	}
+}
+
 func TestProbeMatcherDefersTheModemUntilRestored(t *testing.T) {
 	t.Parallel()
 

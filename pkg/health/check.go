@@ -22,6 +22,8 @@ type Check struct {
 	Interval time.Duration
 	// Threshold is how long a condition must be bad before a PROBLEM.
 	Threshold time.Duration
+	// ResolveAfter is how long a condition must stay good before RESOLVED.
+	ResolveAfter time.Duration
 	// Mode is the default delivery mode of the check's messages.
 	Mode Mode
 	// NeedsInternet skips the check while the outside is known down.
@@ -33,6 +35,12 @@ type Check struct {
 	DependsOn string
 	// Run performs one run of the check.
 	Run func(ctx context.Context) CheckResult
+}
+
+// Timing is the check's interval, threshold and resolve delay, as the engine
+// takes them.
+func (c *Check) Timing() Timing {
+	return Timing{Interval: c.Interval, Threshold: c.Threshold, ResolveAfter: c.ResolveAfter}
 }
 
 // CheckError is a checker error that carries its own key, so a run can raise

@@ -632,7 +632,7 @@ func feed(e *health.Engine, now time.Time, res health.CheckResult) (alerts []hea
 			unreadable = append(unreadable, r.Key+"/unreadable")
 		}
 	}
-	alerts = e.Apply(now, "temps", time.Minute, 0, res.Readings)
+	alerts = e.Apply(now, "temps", health.Timing{Interval: time.Minute}, res.Readings)
 	for _, k := range res.Forget {
 		e.Clear(k)
 	}

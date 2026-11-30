@@ -45,8 +45,11 @@ type Condition struct {
 	BadFor        time.Duration
 	LastReadingAt time.Time
 	LastText      string
-	Open          bool
-	OpenedAt      time.Time
+	// GoodSince is when the current uninterrupted good streak of an open
+	// condition began (zero when bad or not waiting).
+	GoodSince time.Time
+	Open      bool
+	OpenedAt  time.Time
 }
 
 // Engine is the pure threshold state machine. It is safe for concurrent use.
@@ -60,10 +63,22 @@ func NewEngine() *Engine {
 	return &Engine{conds: make(map[string]*Condition)}
 }
 
+// Timing is how the engine times one check's conditions. Named fields keep
+// the three durations from being swapped at a call site.
+type Timing struct {
+	// Interval is the check's period.
+	Interval time.Duration
+	// Threshold is how long a condition must be bad (counting only observed
+	// time) before a problem is raised.
+	Threshold time.Duration
+	// ResolveAfter is how long an open condition must stay good before
+	// RESOLVED is sent (0 resolves at once).
+	ResolveAfter time.Duration
+}
+
 // Apply feeds one run of a check to the engine and returns the alerts to
-// deliver. interval is the check's period and threshold how long a condition
-// must be bad (counting only observed time) before a problem is raised.
-func (e *Engine) Apply(now time.Time, check string, interval, threshold time.Duration, readings []Reading) []Alert {
+// deliver, timed by t.
+func (e *Engine) Apply(now time.Time, check string, t Timing, readings []Reading) []Alert {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
@@ -76,9 +91,9 @@ func (e *Engine) Apply(now time.Time, check string, interval, threshold time.Dur
 		}
 		switch r.Verdict {
 		case Bad:
-			out = e.bad(out, now, check, interval, threshold, r)
+			out = e.bad(out, now, check, t.Interval, t.Threshold, r)
 		case Good:
-			out = e.good(out, check, r)
+			out = e.good(out, now, check, t.ResolveAfter, r)
 		case Unknown:
 			// Unreadable: no transition, LastReadingAt stays put.
 		}
@@ -204,6 +219,7 @@ func (e *Engine) bad(out []Alert, now time.Time, check string, interval, thresho
 	c.Check = check
 	c.LastReadingAt = now
 	c.LastText = r.Text
+	c.GoodSince = time.Time{}
 	if c.Open || c.BadFor < threshold {
 		return out
 	}
@@ -216,10 +232,23 @@ func (e *Engine) bad(out []Alert, now time.Time, check string, interval, thresho
 	})
 }
 
-func (e *Engine) good(out []Alert, check string, r Reading) []Alert {
+func (e *Engine) good(out []Alert, now time.Time, check string, resolveAfter time.Duration, r Reading) []Alert {
 	c, ok := e.conds[r.Key]
 	if !ok {
 		return out
+	}
+	if c.Open && resolveAfter > 0 {
+		if c.GoodSince.IsZero() {
+			c.GoodSince = now
+		}
+		c.LastReadingAt = now
+		if now.Sub(c.GoodSince) < resolveAfter {
+			if r.Text != "" {
+				c.LastText = r.Text
+			}
+
+			return out
+		}
 	}
 	delete(e.conds, r.Key)
 	if !c.Open {

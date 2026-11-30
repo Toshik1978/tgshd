@@ -190,7 +190,7 @@ func applyStep(ctx context.Context, db *sql.DB, version int, ddl string) error {
 
 // migrations returns the ordered schema steps; step N brings user_version to N.
 func migrations() []string {
-	return []string{schemaV1, schemaV2, schemaV3, schemaV4}
+	return []string{schemaV1, schemaV2, schemaV3, schemaV4, schemaV5}
 }
 
 const schemaV1 = `
@@ -257,4 +257,11 @@ ALTER TABLE queue ADD COLUMN since INTEGER;
 // read back with an empty route, which resolves by kind at Flush.
 const schemaV4 = `
 ALTER TABLE queue ADD COLUMN route TEXT NOT NULL DEFAULT '';
+`
+
+// schemaV5 keeps when an open condition's good streak began (resolve_after
+// wait), so a problem waiting to resolve survives a restart. NULL, which every
+// row written before it holds, means not waiting.
+const schemaV5 = `
+ALTER TABLE conditions ADD COLUMN good_since INTEGER;
 `

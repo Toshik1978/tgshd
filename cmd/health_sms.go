@@ -181,7 +181,10 @@ func buildModemProbeCheck(
 		return checkSet{Errors: []startError{{Key: modemProbeCheckName + "/config/invalid", Text: err.Error()}}}, nil
 	}
 	st := &probeState{probe: probe}
-	common := hcfg.Common{Interval: hcfg.Duration(modemProbeInterval), Mode: hcfg.ModeTLG, PauseInQuietWindows: true}
+	common := hcfg.Common{
+		Interval: hcfg.Duration(modemProbeInterval), Mode: hcfg.ModeTLG, PauseInQuietWindows: true,
+		ResolveAfter: mp.ResolveAfter,
+	}
 
 	return checkSet{
 		Checks:     []health.Check{newCheck(modemProbeCheckName, common, st.run)},

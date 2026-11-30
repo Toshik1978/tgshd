@@ -126,7 +126,7 @@ func TestNoRouteIsRouterDown(t *testing.T) {
 	}
 
 	e := health.NewEngine()
-	alerts := e.Apply(t0(), network.Name, 5*time.Minute, 0, res.Readings)
+	alerts := e.Apply(t0(), network.Name, health.Timing{Interval: 5 * time.Minute}, res.Readings)
 	if len(alerts) != 1 || alerts[0].Kind != health.AlertProblem || alerts[0].Text != "No usable default route" {
 		t.Fatalf("alerts = %+v, want one PROBLEM", alerts)
 	}
@@ -159,7 +159,7 @@ func TestCauseShiftOneOutage(t *testing.T) {
 		if res.Err != nil {
 			t.Fatalf("step %d: err = %v", i, res.Err)
 		}
-		for _, a := range e.Apply(now, network.Name, 5*time.Minute, 5*time.Minute, res.Readings) {
+		for _, a := range e.Apply(now, network.Name, health.Timing{Interval: 5 * time.Minute, Threshold: 5 * time.Minute}, res.Readings) {
 			switch a.Kind {
 			case health.AlertProblem:
 				problems++

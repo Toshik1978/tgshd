@@ -902,7 +902,7 @@ func (r *Runner) apply(c *cycle, chk health.Check, res health.CheckResult) {
 		}
 		c.failCheck(chk.Name, rd.Key+"/unreadable", text)
 	}
-	for _, a := range r.engine.Apply(c.now, chk.Name, chk.Interval, chk.Threshold, res.Readings) {
+	for _, a := range r.engine.Apply(c.now, chk.Name, chk.Timing(), res.Readings) {
 		if a.Mode == health.ModeDefault {
 			a.Mode = chk.Mode
 		}

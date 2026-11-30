@@ -1441,7 +1441,7 @@ func TestNoVerdictKeepsProblem(t *testing.T) {
 	hkey := "disks/" + serialSATA + "/health"
 	apply := func() health.CheckResult {
 		res := c.Run(t.Context())
-		engine.Apply(clk.now(), checkName, 15*time.Minute, 0, res.Readings)
+		engine.Apply(clk.now(), checkName, health.Timing{Interval: 15 * time.Minute}, res.Readings)
 
 		return res
 	}
@@ -1457,7 +1457,7 @@ func TestNoVerdictKeepsProblem(t *testing.T) {
 	src.set("sda", d)
 	clk.add(15 * time.Minute)
 	res := c.Run(t.Context())
-	alerts := engine.Apply(clk.now(), checkName, 15*time.Minute, 0, res.Readings)
+	alerts := engine.Apply(clk.now(), checkName, health.Timing{Interval: 15 * time.Minute}, res.Readings)
 
 	if r, ok := find(res, hkey); ok {
 		t.Errorf("health reading without a verdict: %+v", r)
@@ -1485,7 +1485,7 @@ func TestNoVerdictKeepsProblem(t *testing.T) {
 	clk.add(15 * time.Minute)
 	res = c.Run(t.Context())
 	resolved := false
-	for _, a := range engine.Apply(clk.now(), checkName, 15*time.Minute, 0, res.Readings) {
+	for _, a := range engine.Apply(clk.now(), checkName, health.Timing{Interval: 15 * time.Minute}, res.Readings) {
 		resolved = resolved || (a.Kind == health.AlertResolved && a.Key == hkey)
 	}
 	if !resolved {

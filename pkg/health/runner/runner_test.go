@@ -503,10 +503,10 @@ func TestCheckErrIsCheckerErrorWithoutStateChange(t *testing.T) {
 // errors of different commands are told apart.
 func TestCheckerErrorNamesTheCheck(t *testing.T) {
 	auth := newFakeCheck(nil, "command/queue-ok", health.CheckResult{Err: errors.New("exit status 1")})
-	embed := newFakeCheck(nil, "command/db-dump", health.CheckResult{Err: health.CheckError{
+	dump := newFakeCheck(nil, "command/db-dump", health.CheckResult{Err: health.CheckError{
 		Subject: "probe", Kind: "spawn", Err: errors.New("no such file"),
 	}})
-	f := newFixture(t, &fakeStore{}, checkOf(auth), checkOf(embed))
+	f := newFixture(t, &fakeStore{}, checkOf(auth), checkOf(dump))
 	f.tick(t)
 
 	tlg := f.tlg.texts()
@@ -2261,5 +2261,36 @@ func TestCheckpointWithDoneCtxStillWrites(t *testing.T) {
 		if st.checkpoints != before+1 {
 			t.Fatalf("checkpoints = %d after a stop with a done ctx, want %d", st.checkpoints, before+1)
 		}
+	}
+}
+
+func TestRestoredWaitingConditionResolvesOnSchedule(t *testing.T) {
+	st := &fakeStore{}
+	ups := newFakeCheck(nil, "ups", reading("ups/main", health.Bad, "on battery"))
+	chk := checkOf(ups)
+	chk.ResolveAfter = 3 * Tick
+	f1 := newFixture(t, st, chk)
+	f1.tick(t)
+
+	ups.set(reading("ups/main", health.Good, ""))
+	f1.next(t) // good run starts the wait; GoodSince is persisted.
+
+	if got := f1.tlg.texts(); countContaining(got, "RESOLVED") != 0 {
+		t.Fatalf("telegram = %q, want no RESOLVED while waiting", got)
+	}
+
+	f2 := newFixture(t, st, chk) // restart over the same state.
+	f2.now = f1.now.Add(Tick)
+	f2.tick(t)
+
+	if got := f2.tlg.texts(); countContaining(got, "RESOLVED") != 0 {
+		t.Fatalf("telegram = %q, want no RESOLVED before resolve_after elapses", got)
+	}
+
+	f2.now = f1.now.Add(3 * Tick)
+	f2.tick(t)
+
+	if got := f2.tlg.texts(); countContaining(got, "RESOLVED: on battery") != 1 {
+		t.Fatalf("telegram = %q, want one RESOLVED after resolve_after", got)
 	}
 }

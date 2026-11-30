@@ -42,7 +42,7 @@ func TestThresholdCountsReadingTime(t *testing.T) {
 		{6 * iv, Good, nil},
 	}
 	for i, s := range steps {
-		got := kinds(e.Apply(t0.Add(s.at), "disks", iv, th, rd(s.v, "x")))
+		got := kinds(e.Apply(t0.Add(s.at), "disks", Timing{Interval: iv, Threshold: th}, rd(s.v, "x")))
 		if len(got) != len(s.want) || (len(got) == 1 && got[0] != s.want[0]) {
 			t.Fatalf("step %d: got %v want %v", i, got, s.want)
 		}
@@ -55,7 +55,7 @@ func TestThresholdCountsReadingTime(t *testing.T) {
 func TestThresholdZeroFiresOnFirstBad(t *testing.T) {
 	t0 := start()
 	e := NewEngine()
-	alerts := e.Apply(t0, "c", iv, 0, rd(Bad, "boom"))
+	alerts := e.Apply(t0, "c", Timing{Interval: iv}, rd(Bad, "boom"))
 	if len(alerts) != 1 || alerts[0].Kind != AlertProblem {
 		t.Fatalf("got %v", alerts)
 	}
@@ -69,9 +69,9 @@ func TestGapIsCapped(t *testing.T) {
 	t0 := start()
 	e := NewEngine()
 	th := 10 * time.Minute
-	e.Apply(t0, "c", iv, th, rd(Bad, "x"))
+	e.Apply(t0, "c", Timing{Interval: iv, Threshold: th}, rd(Bad, "x"))
 	// an hour-long gap only counts 1.5 intervals
-	if alerts := e.Apply(t0.Add(time.Hour), "c", iv, th, rd(Bad, "x")); len(alerts) != 0 {
+	if alerts := e.Apply(t0.Add(time.Hour), "c", Timing{Interval: iv, Threshold: th}, rd(Bad, "x")); len(alerts) != 0 {
 		t.Fatalf("unexpected %v", alerts)
 	}
 	c, _ := e.Condition(key)
@@ -87,8 +87,8 @@ func TestUnknownChangesNothing(t *testing.T) {
 	t0 := start()
 	e := NewEngine()
 	th := 2 * time.Minute
-	e.Apply(t0, "c", iv, th, rd(Bad, "x"))
-	if alerts := e.Apply(t0.Add(iv), "c", iv, th, rd(Unknown, "err")); len(alerts) != 0 {
+	e.Apply(t0, "c", Timing{Interval: iv, Threshold: th}, rd(Bad, "x"))
+	if alerts := e.Apply(t0.Add(iv), "c", Timing{Interval: iv, Threshold: th}, rd(Unknown, "err")); len(alerts) != 0 {
 		t.Fatalf("unexpected %v", alerts)
 	}
 	c, _ := e.Condition(key)
@@ -96,10 +96,10 @@ func TestUnknownChangesNothing(t *testing.T) {
 		t.Fatalf("unknown altered state: %+v", c)
 	}
 	// next judged reading is capped relative to t0: 1.5 min < 2 min
-	if alerts := e.Apply(t0.Add(5*iv), "c", iv, th, rd(Bad, "x")); len(alerts) != 0 {
+	if alerts := e.Apply(t0.Add(5*iv), "c", Timing{Interval: iv, Threshold: th}, rd(Bad, "x")); len(alerts) != 0 {
 		t.Fatalf("unexpected %v", alerts)
 	}
-	if alerts := e.Apply(t0.Add(6*iv), "c", iv, th, rd(Bad, "x")); len(alerts) != 1 {
+	if alerts := e.Apply(t0.Add(6*iv), "c", Timing{Interval: iv, Threshold: th}, rd(Bad, "x")); len(alerts) != 1 {
 		t.Fatalf("expected problem, got %v", alerts)
 	}
 }
@@ -107,7 +107,7 @@ func TestUnknownChangesNothing(t *testing.T) {
 func TestUnknownOnHealthyCreatesNothing(t *testing.T) {
 	t0 := start()
 	e := NewEngine()
-	e.Apply(t0, "c", iv, 0, rd(Unknown, "err"))
+	e.Apply(t0, "c", Timing{Interval: iv}, rd(Unknown, "err"))
 	if len(e.Conditions()) != 0 {
 		t.Fatal("unknown created a condition")
 	}
@@ -116,8 +116,8 @@ func TestUnknownOnHealthyCreatesNothing(t *testing.T) {
 func TestGoodResetsStreakWithoutMessage(t *testing.T) {
 	t0 := start()
 	e := NewEngine()
-	e.Apply(t0, "c", iv, time.Hour, rd(Bad, "x"))
-	if alerts := e.Apply(t0.Add(iv), "c", iv, time.Hour, rd(Good, "")); len(alerts) != 0 {
+	e.Apply(t0, "c", Timing{Interval: iv, Threshold: time.Hour}, rd(Bad, "x"))
+	if alerts := e.Apply(t0.Add(iv), "c", Timing{Interval: iv, Threshold: time.Hour}, rd(Good, "")); len(alerts) != 0 {
 		t.Fatalf("unexpected %v", alerts)
 	}
 	if len(e.Conditions()) != 0 {
@@ -130,18 +130,18 @@ func TestReadingSinceSetsStreakStart(t *testing.T) {
 	e := NewEngine()
 	since := t0.Add(-15 * time.Minute)
 	r := []Reading{{Key: key, Verdict: Bad, Text: "hot", Since: since}}
-	alerts := e.Apply(t0, "c", iv, 0, r)
+	alerts := e.Apply(t0, "c", Timing{Interval: iv}, r)
 	if len(alerts) != 1 || !alerts[0].StreakStart.Equal(since) {
 		t.Fatalf("got %+v, want streak start %v", alerts, since)
 	}
 	// A later Since never moves an existing streak, and a future one is ignored.
 	r[0].Since = t0.Add(time.Hour)
-	e.Apply(t0.Add(iv), "c", iv, 0, r)
+	e.Apply(t0.Add(iv), "c", Timing{Interval: iv}, r)
 	if got := e.Conditions()[0].StreakStart; !got.Equal(since) {
 		t.Fatalf("streak start moved to %v", got)
 	}
 	e2 := NewEngine()
-	if got := e2.Apply(t0, "c", iv, 0, r); !got[0].StreakStart.Equal(t0) {
+	if got := e2.Apply(t0, "c", Timing{Interval: iv}, r); !got[0].StreakStart.Equal(t0) {
 		t.Fatalf("future Since honoured: %+v", got)
 	}
 }
@@ -149,8 +149,8 @@ func TestReadingSinceSetsStreakStart(t *testing.T) {
 func TestResolvedCarriesStreakStart(t *testing.T) {
 	t0 := start()
 	e := NewEngine()
-	e.Apply(t0, "c", iv, 0, rd(Bad, "boom"))
-	alerts := e.Apply(t0.Add(iv), "c", iv, 0, rd(Good, ""))
+	e.Apply(t0, "c", Timing{Interval: iv}, rd(Bad, "boom"))
+	alerts := e.Apply(t0.Add(iv), "c", Timing{Interval: iv}, rd(Good, ""))
 	if len(alerts) != 1 || alerts[0].Kind != AlertResolved || !alerts[0].StreakStart.Equal(t0) ||
 		alerts[0].Text != "boom" {
 		t.Fatalf("got %+v", alerts)
@@ -166,7 +166,7 @@ func TestEventReadings(t *testing.T) {
 		{Key: "a", Verdict: Good, Text: "three", Kind: Event},
 		{Key: "a", Text: "four", Kind: Event},
 	}
-	alerts := e.Apply(t0, "c", iv, 0, rs)
+	alerts := e.Apply(t0, "c", Timing{Interval: iv}, rs)
 	if len(alerts) != 4 || alerts[0].Kind != AlertEvent || alerts[1].Text != "two" || alerts[3].Text != "four" ||
 		alerts[0].Mode != ModeTelegram {
 		t.Fatalf("got %+v", alerts)
@@ -179,11 +179,11 @@ func TestEventReadings(t *testing.T) {
 func TestClear(t *testing.T) {
 	t0 := start()
 	e := NewEngine()
-	e.Apply(t0, "c", iv, 0, rd(Bad, "x"))
+	e.Apply(t0, "c", Timing{Interval: iv}, rd(Bad, "x"))
 	if !e.Clear(key) || e.Clear(key) {
 		t.Fatal("Clear should report presence once")
 	}
-	if alerts := e.Apply(t0.Add(iv), "c", iv, 0, rd(Good, "")); len(alerts) != 0 {
+	if alerts := e.Apply(t0.Add(iv), "c", Timing{Interval: iv}, rd(Good, "")); len(alerts) != 0 {
 		t.Fatalf("resolved after clear: %v", alerts)
 	}
 }
@@ -191,8 +191,8 @@ func TestClear(t *testing.T) {
 func TestRestoreRoundTrip(t *testing.T) {
 	t0 := start()
 	e := NewEngine()
-	e.Apply(t0, "c", iv, 0, rd(Bad, "x"))
-	e.Apply(t0, "c", iv, time.Hour, []Reading{{Key: "b", Verdict: Bad, Text: "y"}})
+	e.Apply(t0, "c", Timing{Interval: iv}, rd(Bad, "x"))
+	e.Apply(t0, "c", Timing{Interval: iv, Threshold: time.Hour}, []Reading{{Key: "b", Verdict: Bad, Text: "y"}})
 	saved := e.Conditions()
 	if len(saved) != 2 || saved[0].Key != "b" {
 		t.Fatalf("not sorted/complete: %+v", saved)
@@ -202,7 +202,8 @@ func TestRestoreRoundTrip(t *testing.T) {
 	if open := f.OpenConditions(); len(open) != 1 || open[0].Key != key {
 		t.Fatalf("open = %+v", open)
 	}
-	if alerts := f.Apply(t0.Add(iv), "c", iv, 0, rd(Good, "")); len(alerts) != 1 || alerts[0].Kind != AlertResolved {
+	alerts := f.Apply(t0.Add(iv), "c", Timing{Interval: iv}, rd(Good, ""))
+	if len(alerts) != 1 || alerts[0].Kind != AlertResolved {
 		t.Fatalf("restored open not resolved: %v", alerts)
 	}
 }
@@ -210,8 +211,8 @@ func TestRestoreRoundTrip(t *testing.T) {
 func TestNegativeElapsedAddsNothing(t *testing.T) {
 	t0 := start()
 	e := NewEngine()
-	e.Apply(t0, "c", iv, time.Hour, rd(Bad, "x"))
-	e.Apply(t0.Add(-time.Hour), "c", iv, time.Hour, rd(Bad, "x"))
+	e.Apply(t0, "c", Timing{Interval: iv, Threshold: time.Hour}, rd(Bad, "x"))
+	e.Apply(t0.Add(-time.Hour), "c", Timing{Interval: iv, Threshold: time.Hour}, rd(Bad, "x"))
 	if c, _ := e.Condition(key); c.BadFor != 0 {
 		t.Fatalf("BadFor = %v", c.BadFor)
 	}
@@ -220,11 +221,11 @@ func TestNegativeElapsedAddsNothing(t *testing.T) {
 func TestRestoredOpenDoesNotRepeatProblem(t *testing.T) {
 	t0 := start()
 	e := NewEngine()
-	e.Apply(t0, "c", iv, 0, rd(Bad, "x"))
+	e.Apply(t0, "c", Timing{Interval: iv}, rd(Bad, "x"))
 	f := NewEngine()
 	f.Restore(e.Conditions())
 
-	if alerts := f.Apply(t0.Add(iv), "c", iv, 0, rd(Bad, "x")); len(alerts) != 0 {
+	if alerts := f.Apply(t0.Add(iv), "c", Timing{Interval: iv}, rd(Bad, "x")); len(alerts) != 0 {
 		t.Fatalf("duplicate after restore: %v", alerts)
 	}
 }
@@ -232,9 +233,9 @@ func TestRestoredOpenDoesNotRepeatProblem(t *testing.T) {
 func TestUnknownKeepsOpen(t *testing.T) {
 	t0 := start()
 	e := NewEngine()
-	e.Apply(t0, "c", iv, 0, rd(Bad, "x"))
+	e.Apply(t0, "c", Timing{Interval: iv}, rd(Bad, "x"))
 
-	if alerts := e.Apply(t0.Add(iv), "c", iv, 0, rd(Unknown, "err")); len(alerts) != 0 {
+	if alerts := e.Apply(t0.Add(iv), "c", Timing{Interval: iv}, rd(Unknown, "err")); len(alerts) != 0 {
 		t.Fatalf("unexpected %v", alerts)
 	}
 
@@ -246,7 +247,7 @@ func TestUnknownKeepsOpen(t *testing.T) {
 func TestMergeAddsOnlyAbsentKeys(t *testing.T) {
 	t0 := start()
 	e := NewEngine()
-	e.Apply(t0, "c", iv, 0, rd(Bad, "memory"))
+	e.Apply(t0, "c", Timing{Interval: iv}, rd(Bad, "memory"))
 
 	e.Merge([]Condition{
 		{Key: key, Check: "c", LastText: "stored", Open: true},
@@ -264,9 +265,9 @@ func TestMergeAddsOnlyAbsentKeys(t *testing.T) {
 func TestZeroVerdictIsUnknown(t *testing.T) {
 	t0 := start()
 	e := NewEngine()
-	e.Apply(t0, "c", iv, 0, rd(Bad, "x"))
+	e.Apply(t0, "c", Timing{Interval: iv}, rd(Bad, "x"))
 
-	if alerts := e.Apply(t0.Add(iv), "c", iv, 0, []Reading{{Key: key}}); len(alerts) != 0 {
+	if alerts := e.Apply(t0.Add(iv), "c", Timing{Interval: iv}, []Reading{{Key: key}}); len(alerts) != 0 {
 		t.Fatalf("zero-verdict reading resolved: %v", alerts)
 	}
 }
@@ -278,7 +279,7 @@ func TestReopen(t *testing.T) {
 	open := func() *Engine {
 		e := NewEngine()
 		for i := range 3 {
-			e.Apply(t0.Add(time.Duration(i)*iv), "c", iv, th, rd(Bad, "x"))
+			e.Apply(t0.Add(time.Duration(i)*iv), "c", Timing{Interval: iv, Threshold: th}, rd(Bad, "x"))
 		}
 		return e
 	}
@@ -304,7 +305,7 @@ func TestReopen(t *testing.T) {
 	t.Run("next bad reading raises the problem at once", func(t *testing.T) {
 		e := open()
 		e.Reopen(key)
-		got := e.Apply(t0.Add(3*iv), "c", iv, th, rd(Bad, "x"))
+		got := e.Apply(t0.Add(3*iv), "c", Timing{Interval: iv, Threshold: th}, rd(Bad, "x"))
 		if len(got) != 1 || got[0].Kind != AlertProblem {
 			t.Fatalf("got %v", got)
 		}
@@ -313,7 +314,7 @@ func TestReopen(t *testing.T) {
 	t.Run("good reading resolves silently", func(t *testing.T) {
 		e := open()
 		e.Reopen(key)
-		if got := e.Apply(t0.Add(3*iv), "c", iv, th, rd(Good, "ok")); len(got) != 0 {
+		if got := e.Apply(t0.Add(3*iv), "c", Timing{Interval: iv, Threshold: th}, rd(Good, "ok")); len(got) != 0 {
 			t.Fatalf("unexpected alerts %v", got)
 		}
 		if _, ok := e.Condition(key); ok {
@@ -326,7 +327,7 @@ func TestReopen(t *testing.T) {
 		if e.Reopen(key) {
 			t.Fatal("untracked key reported true")
 		}
-		e.Apply(t0, "c", iv, th, rd(Bad, "x"))
+		e.Apply(t0, "c", Timing{Interval: iv, Threshold: th}, rd(Bad, "x"))
 		before, _ := e.Condition(key)
 		if e.Reopen(key) {
 			t.Fatal("not-open condition reported true")
@@ -335,4 +336,113 @@ func TestReopen(t *testing.T) {
 			t.Fatalf("changed: %+v vs %+v", after, before)
 		}
 	})
+}
+
+func TestResolveAfter(t *testing.T) {
+	const ra = 5 * time.Minute
+	type step struct {
+		at   time.Duration
+		v    Verdict
+		text string
+		want []AlertKind
+		// wantText is checked on the single alert, when set.
+		wantText string
+		// goodSince is the expected GoodSince offset; -1 means zero.
+		goodSince time.Duration
+	}
+	none := time.Duration(-1)
+	tests := []struct {
+		name  string
+		ra    time.Duration
+		th    time.Duration
+		steps []step
+		left  int // conditions left tracked at the end
+	}{
+		{"zero resolves at once", 0, 0, []step{
+			{0, Bad, "p", []AlertKind{AlertProblem}, "p", none},
+			{iv, Good, "ok", []AlertKind{AlertResolved}, "ok", none},
+		}, 0},
+		{"good waits then resolves with completing text", ra, 0, []step{
+			{0, Bad, "p", []AlertKind{AlertProblem}, "p", none},
+			{iv, Good, "g1", nil, "", iv},
+			{3 * iv, Good, "g2", nil, "", iv},
+			{iv + ra, Good, "g3", []AlertKind{AlertResolved}, "g3", none},
+		}, 0},
+		{"completing reading without text uses last text", ra, 0, []step{
+			{0, Bad, "p", []AlertKind{AlertProblem}, "p", none},
+			{iv, Good, "g1", nil, "", iv},
+			{2 * iv, Good, "", nil, "", iv},
+			{iv + ra, Good, "", []AlertKind{AlertResolved}, "g1", none},
+		}, 0},
+		{"just short of delay does not resolve", ra, 0, []step{
+			{0, Bad, "p", []AlertKind{AlertProblem}, "p", none},
+			{iv, Good, "g", nil, "", iv},
+			{iv + ra - time.Second, Good, "g", nil, "", iv},
+		}, 1},
+		{"bad while waiting clears GoodSince, no alert", ra, 0, []step{
+			{0, Bad, "p", []AlertKind{AlertProblem}, "p", none},
+			{iv, Good, "g", nil, "", iv},
+			{2 * iv, Bad, "p2", nil, "", none},
+			{3 * iv, Good, "g", nil, "", 3 * iv},
+			{3*iv + ra, Good, "g", []AlertKind{AlertResolved}, "g", none},
+		}, 0},
+		{"toggling yields one problem and no resolved", ra, 0, []step{
+			{0, Bad, "p", []AlertKind{AlertProblem}, "p", none},
+			{iv, Good, "g", nil, "", iv},
+			{2 * iv, Bad, "p", nil, "", none},
+			{3 * iv, Good, "g", nil, "", 3 * iv},
+			{4 * iv, Bad, "p", nil, "", none},
+			{5 * iv, Good, "g", nil, "", 5 * iv},
+			{6 * iv, Bad, "p", nil, "", none},
+		}, 1},
+		{"non-open streak then good is deleted", ra, time.Hour, []step{
+			{0, Bad, "p", nil, "", none},
+			{iv, Good, "g", nil, "", none},
+		}, 0},
+		{"unknown while waiting neither breaks nor resets the wait", ra, 0, []step{
+			{0, Bad, "p", []AlertKind{AlertProblem}, "p", none},
+			{iv, Good, "g1", nil, "", iv},
+			{2 * iv, Unknown, "err", nil, "", iv},
+			{iv + ra, Good, "g2", []AlertKind{AlertResolved}, "g2", none},
+		}, 0},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			e := NewEngine()
+			timing := Timing{Interval: iv, Threshold: tc.th, ResolveAfter: tc.ra}
+			for i, s := range tc.steps {
+				checkResolveStep(t, e, i, timing, s.at, s.v, s.text, s.want, s.wantText, s.goodSince)
+			}
+			if n := len(e.Conditions()); n != tc.left {
+				t.Fatalf("tracked %d want %d", n, tc.left)
+			}
+		})
+	}
+}
+
+func checkResolveStep(
+	t *testing.T, e *Engine, i int, timing Timing, at time.Duration, v Verdict, text string,
+	want []AlertKind, wantText string, goodSince time.Duration,
+) {
+	t.Helper()
+	t0 := start()
+	got := e.Apply(t0.Add(at), "c", timing, rd(v, text))
+	ks := kinds(got)
+	if len(ks) != len(want) || (len(ks) == 1 && ks[0] != want[0]) {
+		t.Fatalf("step %d: got %v want %v", i, ks, want)
+	}
+	if len(got) == 1 && got[0].Text != wantText {
+		t.Fatalf("step %d: text %q want %q", i, got[0].Text, wantText)
+	}
+	c, ok := e.Condition(key)
+	if !ok {
+		return
+	}
+	wantSince := time.Time{}
+	if goodSince >= 0 {
+		wantSince = t0.Add(goodSince)
+	}
+	if !c.GoodSince.Equal(wantSince) {
+		t.Fatalf("step %d: GoodSince %v want %v", i, c.GoodSince, wantSince)
+	}
 }

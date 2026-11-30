@@ -512,6 +512,7 @@ func newCheck(name string, c hcfg.Common, run func(context.Context) health.Check
 		Name:          name,
 		Interval:      c.Interval.Duration(),
 		Threshold:     c.Threshold.Duration(),
+		ResolveAfter:  c.ResolveAfter.Duration(),
 		Mode:          health.Mode(c.Mode),
 		NeedsInternet: c.NeedsInternet,
 		PauseInQuiet:  c.PauseInQuietWindows,

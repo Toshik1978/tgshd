@@ -97,8 +97,8 @@ func TestOpenCreatesSchema(t *testing.T) {
 			t.Errorf("index %s missing", n)
 		}
 	}
-	if v := pragma(t, s.db, "user_version"); v != "4" {
-		t.Errorf("user_version = %s, want 4", v)
+	if v := pragma(t, s.db, "user_version"); v != "5" {
+		t.Errorf("user_version = %s, want 5", v)
 	}
 	if v := pragma(t, s.db, "journal_mode"); v != "wal" {
 		t.Errorf("journal_mode = %s, want wal", v)
@@ -157,8 +157,8 @@ func TestOpenIsIdempotentAndKeepsData(t *testing.T) {
 	if got := kvValue(t, s.db, "a"); got != "b" {
 		t.Errorf("kv a = %q, want b", got)
 	}
-	if got := pragma(t, s.db, "user_version"); got != "4" {
-		t.Errorf("user_version = %s, want 4", got)
+	if got := pragma(t, s.db, "user_version"); got != "5" {
+		t.Errorf("user_version = %s, want 5", got)
 	}
 }
 
@@ -379,8 +379,8 @@ func TestMigrateV1ToCurrent(t *testing.T) {
 		t.Fatalf("Open: %v", err)
 	}
 	defer func() { _ = s.Close() }()
-	if v := pragma(t, s.db, "user_version"); v != "4" {
-		t.Errorf("user_version = %s, want 4", v)
+	if v := pragma(t, s.db, "user_version"); v != "5" {
+		t.Errorf("user_version = %s, want 5", v)
 	}
 	st, err := s.Load(ctx)
 	if err != nil {
@@ -483,8 +483,8 @@ func TestMigrateV2ToV3(t *testing.T) {
 		t.Fatalf("Open: %v", err)
 	}
 	defer func() { _ = s.Close() }()
-	if v := pragma(t, s.db, "user_version"); v != "4" {
-		t.Errorf("user_version = %s, want 4", v)
+	if v := pragma(t, s.db, "user_version"); v != "5" {
+		t.Errorf("user_version = %s, want 5", v)
 	}
 	st, err := s.Load(ctx)
 	if err != nil {
@@ -527,8 +527,8 @@ func TestMigrateV3ToV4(t *testing.T) {
 		t.Fatalf("Open: %v", err)
 	}
 	defer func() { _ = s.Close() }()
-	if v := pragma(t, s.db, "user_version"); v != "4" {
-		t.Errorf("user_version = %s, want 4", v)
+	if v := pragma(t, s.db, "user_version"); v != "5" {
+		t.Errorf("user_version = %s, want 5", v)
 	}
 	st, err := s.Load(ctx)
 	if err != nil {
@@ -536,5 +536,46 @@ func TestMigrateV3ToV4(t *testing.T) {
 	}
 	if len(st.Queue) != 1 || st.Queue[0].ID != 7 || st.Queue[0].Route != (route.Route{}) {
 		t.Errorf("queue = %+v, want the 003 row with an empty route", st.Queue)
+	}
+}
+
+// TestMigrateV4ToV5: migration 5 adds the condition's good_since; a row
+// written before it loads with a zero GoodSince and keeps its other fields.
+func TestMigrateV4ToV5(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	raw, err := sql.Open(driverName, "file:"+filepath.Join(dir, FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		schemaV1,
+		schemaV2,
+		schemaV3,
+		schemaV4,
+		`INSERT INTO conditions (key, check_name, last_text, open, opened_at) VALUES ('k', 'http', 'down', 1, 500)`,
+		"PRAGMA user_version = 4",
+	} {
+		if _, err = raw.ExecContext(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = raw.Close()
+
+	s, err := Open(ctx, dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	if v := pragma(t, s.db, "user_version"); v != "5" {
+		t.Errorf("user_version = %s, want 5", v)
+	}
+	st, err := s.Load(ctx)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(st.Conditions) != 1 || st.Conditions[0].Key != "k" || !st.Conditions[0].Open ||
+		!st.Conditions[0].OpenedAt.Equal(ts(500)) || !st.Conditions[0].GoodSince.IsZero() {
+		t.Errorf("conditions = %+v, want the v4 row with zero GoodSince", st.Conditions)
 	}
 }

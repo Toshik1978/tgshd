@@ -63,7 +63,7 @@ func (r *rig) run(t *testing.T) []string {
 	t.Helper()
 	res := r.chk.Run(context.Background())
 	var keys []string
-	for _, a := range r.eng.Apply(r.now, "memory", rigInterval, r.threshold, res.Readings) {
+	for _, a := range r.eng.Apply(r.now, "memory", health.Timing{Interval: rigInterval, Threshold: r.threshold}, res.Readings) {
 		if a.Kind == health.AlertEvent && strings.HasPrefix(a.Key, keyLimit+"/") {
 			keys = append(keys, a.Key)
 		}
@@ -335,7 +335,7 @@ func TestAuditAnnouncesAContainerJoiningAnOpenProblemOnce(t *testing.T) {
 		rd.Text != "memory: 2 containers run without a memory limit: queue-ok, web-app" {
 		t.Fatalf("problem = %+v", rd)
 	}
-	r.eng.Apply(r.now, "memory", rigInterval, 0, res.Readings)
+	r.eng.Apply(r.now, "memory", health.Timing{Interval: rigInterval}, res.Readings)
 
 	wantEvents(t, "next run", r.run(t))
 }
@@ -392,7 +392,7 @@ func TestAuditCountsAContainerDockerIsRestarting(t *testing.T) {
 	if rd := find(t, res, keyLimit); rd.Text != "memory: 2 containers run without a memory limit: web-app, worker" {
 		t.Fatalf("problem = %+v, want worker still counted", rd)
 	}
-	r.eng.Apply(r.now, "memory", rigInterval, 0, res.Readings)
+	r.eng.Apply(r.now, "memory", health.Timing{Interval: rigInterval}, res.Readings)
 
 	src.containers = []memory.Container{kept("web-app"), kept("worker")}
 	wantEvents(t, "back to running", r.run(t))
@@ -411,7 +411,7 @@ func TestAuditReadFailureIsACheckerErrorAndKeepsTheSet(t *testing.T) {
 	}
 	find(t, res, "memory/available")
 	noLimitReading(t, res)
-	r.eng.Apply(r.now, "memory", rigInterval, 0, res.Readings)
+	r.eng.Apply(r.now, "memory", health.Timing{Interval: rigInterval}, res.Readings)
 
 	src.ctrErr = nil
 	src.containers = append(src.containers, kept("queue-ok"))
