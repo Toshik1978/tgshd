@@ -175,5 +175,8 @@ func attempt(ctx context.Context, c *cycle, last *time.Time, job func(context.Co
 			return
 		}
 		c.fail(key, text+err.Error())
+
+		return
 	}
+	c.ok(key)
 }

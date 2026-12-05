@@ -208,13 +208,6 @@ type Runner struct {
 	// pendingDropped tells that pending records were dropped since they were
 	// last handed to the store; only touched by Do.
 	pendingDropped bool
-	// saveReported tells that a state-write failure went out to the operator
-	// and its recovery notice is due; only touched by Do.
-	saveReported bool
-	// saveReportedAt is when that failure was first reported, and
-	// saveDelivery the channels it went out on.
-	saveReportedAt time.Time
-	saveDelivery   notify.Delivery
 
 	// ticking is held by Do and by Checkpoint, so the stop's checkpoint never
 	// runs inside a tick.
@@ -225,6 +218,9 @@ type Runner struct {
 	// memoryOnly tells that the store holds a newer build's database: the
 	// runner runs as without a store. Set by Load; Do reads it after its Load.
 	memoryOnly bool
+	// loadFresh tells that a Load finished since raiseLoadFailure last ran, so
+	// the load and restore checker errors are judged anew.
+	loadFresh bool
 	// loadErr is the last failed Load, not yet raised by Do.
 	loadErr error
 	// restoreErrs are the persister failures of the successful Load, not yet
@@ -263,6 +259,9 @@ type cycle struct {
 	samples []store.SampleRow
 	fixes   []Fix
 	errs    []checkerErr
+	// stepOK are the runner-step checker-error keys whose step succeeded this
+	// tick; recoverSteps recovers the open ones at once.
+	stepOK []string
 	// ran maps each check that completed a run this tick (its run did not hit
 	// the tick deadline) to the checker-error keys it has, sent or held back.
 	ran map[string]map[string]bool
@@ -422,6 +421,7 @@ func (r *Runner) Load(ctx context.Context) error {
 	}
 	if r.opts.Store == nil {
 		r.loaded = true
+		r.loadFresh = true
 		r.restore(r.opts.Persisters, store.State{})
 
 		return nil
@@ -434,6 +434,7 @@ func (r *Runner) Load(ctx context.Context) error {
 		r.loadErr = fmt.Errorf("%w; running from memory", err)
 		r.memoryOnly = true
 		r.loaded = true
+		r.loadFresh = true
 		r.restore(r.own, store.State{})
 		r.restore(r.opts.Persisters, store.State{})
 
@@ -445,6 +446,7 @@ func (r *Runner) Load(ctx context.Context) error {
 		return fmt.Errorf("load health state: %w", err)
 	}
 	r.loaded = true
+	r.loadFresh = true
 	r.loadedKV = st.KV
 	// The runner's own state goes first: the SMS fallback must never see the
 	// restored queue without the SMS-sent set.
@@ -628,6 +630,7 @@ func (r *Runner) tick(ctx context.Context) error {
 	}
 	r.raise(c)
 	r.recoverChecks(c)
+	r.recoverSteps(c)
 	r.noticeTelegramFailing()
 	// After this tick's RESOLVEDs went out, a key whose condition ended
 	// without one (good again after a reopen), or a stored key of such a
@@ -656,23 +659,59 @@ func (r *Runner) beginSends(ctx context.Context) (context.Context, func()) {
 }
 
 // raiseLoadFailure reports the last failed Load and the persister restore
-// failures, if any, as checker errors, once the load lock is released.
+// failures, if any, as checker errors, once the load lock is released. A Load
+// that finished this tick recovers the open load error, and the restore error
+// when no persister failed to restore. A store of a newer schema is never
+// loaded, so its error stays open.
 func (r *Runner) raiseLoadFailure() {
 	r.loadMu.Lock()
 	err, restoreErrs := r.loadErr, r.restoreErrs
-	r.loadErr, r.restoreErrs = nil, nil
+	fresh, memoryOnly := r.loadFresh, r.memoryOnly
+	r.loadErr, r.restoreErrs, r.loadFresh = nil, nil, false
 	r.loadMu.Unlock()
 
-	if err != nil {
-		r.CheckerError(keyLoad, "cannot load state: "+err.Error())
+	switch {
+	case err != nil:
+		r.reportStep(keyLoad, "cannot load state: "+err.Error())
+	case fresh && !memoryOnly:
+		r.recoverStep(keyLoad)
 	}
-	if len(restoreErrs) > 0 {
+	switch {
+	case len(restoreErrs) > 0:
 		// One message: the key is rate-limited, so a second one would be lost.
 		texts := make([]string, 0, len(restoreErrs))
 		for _, e := range restoreErrs {
 			texts = append(texts, e.Error())
 		}
-		r.CheckerError(KeyRestore, "cannot restore state: "+strings.Join(texts, "; "))
+		r.reportStep(KeyRestore, "cannot restore state: "+strings.Join(texts, "; "))
+	case fresh:
+		r.recoverStep(KeyRestore)
+	}
+}
+
+// reportStep reports a runner-step checker error at once, outside a tick's
+// batch, and records it as open when it went out on a channel.
+func (r *Runner) reportStep(key, text string) {
+	d := r.checker.Report(key, text)
+	if !d.Any() {
+		return
+	}
+	check, _, _ := strings.Cut(key, "/")
+	r.mu.Lock()
+	r.open.Open(key, recovery.Entry{
+		Scope: recovery.ScopeStep, Check: check, Since: r.opts.Now(), Text: text,
+		Telegram: d.Telegram, Emailed: d.Email,
+	})
+	r.mu.Unlock()
+}
+
+// recoverStep delivers the CHECKER OK of the open step error under key, if any.
+func (r *Runner) recoverStep(key string) {
+	r.mu.Lock()
+	rec, ok := r.open.Step(key)
+	r.mu.Unlock()
+	if ok {
+		r.deliverRecovery(&rec)
 	}
 }
 
@@ -682,7 +721,10 @@ func (r *Runner) writeHeartbeat(c *cycle) {
 	}
 	if err := r.opts.Heartbeat.WriteTick(c.now); err != nil {
 		c.fail(keyHeartbeat, "cannot write heartbeat: "+err.Error())
+
+		return
 	}
+	c.ok(keyHeartbeat)
 }
 
 // quietReason probes the maintenance lock and the uptime, and observes the
@@ -697,6 +739,7 @@ func (r *Runner) quietReason(c *cycle) string {
 			held = false
 			c.fail(keyMaintenance, "cannot probe maintenance lock: "+err.Error())
 		} else {
+			c.ok(keyMaintenance)
 			r.observeMaintenance(c, held)
 		}
 	}
@@ -709,6 +752,7 @@ func (r *Runner) quietReason(c *cycle) string {
 		grace = 0
 	} else {
 		uptime = up
+		c.ok(keyUptime)
 	}
 	_, reason := health.Quiet(held, uptime, grace)
 
@@ -778,6 +822,7 @@ func (e tickDeadlineError) Error() string {
 func (r *Runner) raiseOverruns(c *cycle) {
 	switch len(c.overruns) {
 	case 0:
+		c.ok(keyOverrun)
 	case 1:
 		check, text := c.overruns[0][0], c.overruns[0][1]
 		c.failCheck(check, check+"/run/error", text)
@@ -1022,12 +1067,12 @@ func (r *Runner) dispatch(ctx context.Context, c *cycle) {
 	}
 }
 
-// raise reports the tick's checker errors. A check-scoped error that went out
-// on a channel is recorded as open, so a later CHECKER OK can follow it.
+// raise reports the tick's checker errors. A check-scoped or step error that
+// went out on a channel is recorded as open, so a later CHECKER OK can follow it.
 func (r *Runner) raise(c *cycle) {
 	for _, e := range c.errs {
 		d := r.checker.ReportCheck(e.check, e.key, e.text)
-		if e.scope != recovery.ScopeCheck || !d.Any() {
+		if !d.Any() {
 			continue
 		}
 		r.mu.Lock()
@@ -1066,12 +1111,34 @@ func (r *Runner) recoverChecks(c *cycle) {
 	}
 }
 
+// recoverSteps delivers the CHECKER OK of each open step error whose step
+// succeeded this tick.
+func (r *Runner) recoverSteps(c *cycle) {
+	var recovered []recovery.Recovery
+	r.mu.Lock()
+	for _, key := range c.stepOK {
+		if rec, ok := r.open.Step(key); ok {
+			recovered = append(recovered, rec)
+		}
+	}
+	r.mu.Unlock()
+
+	for i := range recovered {
+		r.deliverRecovery(&recovered[i])
+	}
+}
+
 // deliverRecovery sends the CHECKER OK of one recovered checker error, on the
 // channels the error went out on. It is the one place a recovery is delivered;
 // the caller has removed the entry from r.open and does not hold r.mu.
 func (r *Runner) deliverRecovery(rec *recovery.Recovery) {
 	e := rec.Entry
-	r.checker.Recovered(rec.Key, e.Check, e.Text, e.Since, notify.Delivery{Telegram: e.Telegram, Email: e.Emailed})
+	text := e.Text
+	if rec.Key == keySave {
+		// The state-write recovery keeps its own text, not the first error's.
+		text = "state can be saved again"
+	}
+	r.checker.Recovered(rec.Key, e.Check, text, e.Since, notify.Delivery{Telegram: e.Telegram, Email: e.Emailed})
 }
 
 // checkpoint hands the full snapshots and the pending records to the store.
@@ -1079,7 +1146,7 @@ func (r *Runner) deliverRecovery(rec *recovery.Recovery) {
 // unseen stored state) and the records stay pending. A write failure is
 // reported (the store returns it once per outage) and the runner carries on
 // from memory; the first write that succeeds afterwards sends the recovery
-// notice (saveRecovered). The tick's results have been dispatched, so a
+// notice (recoverStep). The tick's results have been dispatched, so a
 // shutdown arriving now must not lose them: the write outlives the
 // cancellation of ctx by up to InterruptedSaveTimeout, and only a write cut
 // off by that is returned.
@@ -1107,16 +1174,12 @@ func (r *Runner) checkpoint(ctx context.Context, c *cycle, loaded bool) error {
 	case err == nil:
 		// A store still degraded returns nil for every failure after the first.
 		if !r.opts.Store.Degraded() {
-			r.saveRecovered()
+			r.recoverStep(keySave)
 		}
 	case saveCtx.Err() != nil:
 		return fmt.Errorf("checkpoint health state: %w", err)
 	default:
-		if d := r.checker.Report(keySave, "cannot save state: "+err.Error()); d.Any() {
-			r.saveReported = true
-			r.saveReportedAt = r.opts.Now()
-			r.saveDelivery = d
-		}
+		r.reportStep(keySave, "cannot save state: "+err.Error())
 	}
 
 	return nil
@@ -1163,19 +1226,6 @@ func (r *Runner) takePending() ([]store.Alert, []store.SampleRow) {
 	r.pendingAlerts, r.pendingSamples, r.pendingDropped = nil, nil, false
 
 	return alerts, samples
-}
-
-// saveRecovered sends the one recovery notice of a reported state-write
-// failure (FR-032, R20) through CheckerErrors.Recovered: by Telegram, and by
-// email when the failure went by email; the failure's rate marks are given
-// back, so a later failure is reported at once.
-func (r *Runner) saveRecovered() {
-	if !r.saveReported {
-		return
-	}
-	r.saveReported = false
-	r.checker.Recovered(keySave, "health", "state can be saved again", r.saveReportedAt,
-		notify.Delivery{Telegram: true, Email: r.saveDelivery.Email})
 }
 
 // records returns the alert-log records of this tick: clears made since the
@@ -1270,10 +1320,16 @@ func (c *cycle) present(check, key string) {
 	}
 }
 
-// fail raises a checker error labelled with the first segment of key.
+// fail raises a runner-step checker error labelled with the first segment of
+// key; it recovers when the step next succeeds (ok).
 func (c *cycle) fail(key, text string) {
 	check, _, _ := strings.Cut(key, "/")
-	c.errs = append(c.errs, checkerErr{check: check, key: key, text: text})
+	c.errs = append(c.errs, checkerErr{check: check, key: key, text: text, scope: recovery.ScopeStep})
+}
+
+// ok records that the runner step behind key succeeded this tick.
+func (c *cycle) ok(key string) {
+	c.stepOK = append(c.stepOK, key)
 }
 
 // failCheck raises a checker error of check, labelled with its whole name; it

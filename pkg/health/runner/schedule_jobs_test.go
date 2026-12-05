@@ -120,6 +120,7 @@ func TestStoredTimeCodec(t *testing.T) {
 type jobs struct {
 	daily, weekly []time.Time
 	dailyErr      error
+	weeklyErr     error
 }
 
 func (j *jobs) options(o *Options) {
@@ -131,7 +132,7 @@ func (j *jobs) options(o *Options) {
 	o.Weekly = func(_ context.Context, now time.Time) error {
 		j.weekly = append(j.weekly, now)
 
-		return nil
+		return j.weeklyErr
 	}
 	o.WeeklySlot = &Slot{Weekday: time.Friday, Hour: 6, Minute: 0}
 }
@@ -385,5 +386,56 @@ func TestRestartRunsTheNetworkCheckFirst(t *testing.T) {
 	f.next(t)
 	if netw.count() != 1 {
 		t.Fatalf("network ran %d times, want its interval kept after the first run", netw.count())
+	}
+}
+
+// A failed daily or weekly job opens a step error; the next successful
+// attempt of that job sends its CHECKER OK once.
+func TestJobStepErrorRecoversOnSuccess(t *testing.T) {
+	tests := []struct {
+		name  string
+		text  string
+		fail  func(j *jobs, err error)
+		start time.Time
+		next  time.Time
+	}{
+		{
+			"daily", "daily job failed: db locked",
+			func(j *jobs, err error) { j.dailyErr = err },
+			t0(), time.Date(2026, 1, 3, 5, 0, 0, 0, zone()),
+		},
+		{
+			"weekly", "weekly job failed: db locked",
+			func(j *jobs, err error) { j.weeklyErr = err },
+			time.Date(2026, 1, 2, 6, 0, 30, 0, zone()), time.Date(2026, 1, 9, 6, 0, 30, 0, zone()),
+		},
+	}
+	for _, c := range tests {
+		t.Run(c.name, func(t *testing.T) {
+			j := &jobs{}
+			c.fail(j, errors.New("db locked"))
+			f := jobFixture(&fakeStore{}, j, t0())
+			f.tick(t)
+			f.now = c.start
+			f.tick(t)
+
+			if got := countContaining(f.tlg.texts(), "CHECKER ERROR: health: "+c.text); got != 1 {
+				t.Fatalf("checker error sent %d times, want 1: %q", got, f.tlg.texts())
+			}
+			if f.r.open.Len() != 1 {
+				t.Fatalf("open = %d, want the step entry", f.r.open.Len())
+			}
+
+			c.fail(j, nil)
+			f.now = c.next
+			f.tick(t)
+
+			if got := countContaining(f.tlg.texts(), "CHECKER OK: health: "+c.text+" (since "); got != 1 {
+				t.Fatalf("CHECKER OK sent %d times, want 1: %q", got, f.tlg.texts())
+			}
+			if f.r.open.Len() != 0 {
+				t.Fatalf("open = %d, want 0", f.r.open.Len())
+			}
+		})
 	}
 }

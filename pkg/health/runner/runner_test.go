@@ -807,12 +807,13 @@ func TestFailedLoadKeepsStoredState(t *testing.T) {
 	f.next(t)
 
 	want := []string{
+		host + ": CHECKER OK: health: cannot load state: database locked (since 05:00)",
 		"stored message",
 		host + ": CHECKER ERROR: health: cannot load state: database locked",
 		host + ": PROBLEM: disk failing (since 05:00)",
 	}
 	if got := f.tlg.texts(); !slices.Equal(got, want) {
-		t.Fatalf("telegram = %q, want stored queue first, no repeated ups PROBLEM: %q", got, want)
+		t.Fatalf("telegram = %q, want the load recovery, stored queue, no repeated ups PROBLEM: %q", got, want)
 	}
 	keys := make([]string, 0, len(st.state.Conditions))
 	for _, c := range st.state.Conditions {
@@ -831,8 +832,8 @@ func TestFailedLoadKeepsStoredState(t *testing.T) {
 	for _, m := range st.state.RateMarks {
 		marks = append(marks, m.Key)
 	}
-	if !slices.Equal(marks, []string{"health/store/load", "kernel/run/error"}) {
-		t.Fatalf("rate marks = %v, want stored and in-memory merged", marks)
+	if !slices.Equal(marks, []string{"kernel/run/error"}) {
+		t.Fatalf("rate marks = %v, want stored and in-memory merged, the load error's given back", marks)
 	}
 }
 
@@ -2643,5 +2644,140 @@ func TestRestartPrunesTheCheckerErrorOfARemovedCheckWithoutAMessage(t *testing.T
 	}
 	if n := countContaining(f2.tlg.texts(), "CHECKER OK"); n != 0 {
 		t.Fatalf("telegram = %q, want no recovery message for a removed check", f2.tlg.texts())
+	}
+}
+
+// A runner step that failed recovers at once, with one CHECKER OK, on the tick
+// its step succeeds; while it keeps failing the entry stays open.
+func TestRunnerStepErrorRecoversWhenStepSucceeds(t *testing.T) {
+	tests := []struct {
+		name      string
+		key       string
+		text      string
+		breakStep func(f *fixture, err error)
+	}{
+		{"heartbeat", keyHeartbeat, "cannot write heartbeat: boom", func(f *fixture, err error) { f.hb.err = err }},
+		{
+			"maintenance probe",
+			keyMaintenance,
+			"cannot probe maintenance lock: boom",
+			func(f *fixture, err error) { f.maint.err = err },
+		},
+		{"uptime", keyUptime, "cannot read uptime: boom", func(f *fixture, err error) { f.up.err = err }},
+	}
+	for _, c := range tests {
+		t.Run(c.name, func(t *testing.T) {
+			f := newFixture(t, &fakeStore{})
+			c.breakStep(f, errors.New("boom"))
+			f.tick(t)
+
+			e, ok := f.r.open.Get(c.key)
+			if !ok || e.Scope != recovery.ScopeStep || e.Owner != "" || !e.Telegram {
+				t.Fatalf("open entry = %+v, %v; want a step-scope entry sent by Telegram", e, ok)
+			}
+
+			f.next(t)
+			if n := countContaining(f.tlg.texts(), "CHECKER OK"); n != 0 || f.r.open.Len() != 1 {
+				t.Fatalf("recovered while the step still fails: %q, open %d", f.tlg.texts(), f.r.open.Len())
+			}
+
+			c.breakStep(f, nil)
+			f.next(t)
+			if n := countContaining(f.tlg.texts(), "CHECKER OK: health: "+c.text+" (since "); n != 1 {
+				t.Fatalf("CHECKER OK sent %d times in %q, want 1", n, f.tlg.texts())
+			}
+			if f.r.open.Len() != 0 {
+				t.Fatalf("open = %d, want 0", f.r.open.Len())
+			}
+
+			f.next(t)
+			if n := countContaining(f.tlg.texts(), "CHECKER OK"); n != 1 {
+				t.Fatalf("CHECKER OK repeated: %q", f.tlg.texts())
+			}
+		})
+	}
+}
+
+// The multi-check overrun error recovers on the first tick whose runs finish
+// with no overrun.
+func TestOverrunStepErrorRecoversOnTickWithoutOverrun(t *testing.T) {
+	f := newFixture(t, &fakeStore{})
+	f.r.open.Open(keyOverrun, recovery.Entry{
+		Scope: recovery.ScopeStep, Check: "health", Since: f.now, Text: "2 checks did not finish", Telegram: true,
+	})
+	f.tick(t)
+
+	if n := countContaining(f.tlg.texts(), "CHECKER OK: health: 2 checks did not finish (since "); n != 1 {
+		t.Fatalf("CHECKER OK sent %d times in %q, want 1", n, f.tlg.texts())
+	}
+	if f.r.open.Len() != 0 {
+		t.Fatalf("open = %d, want 0", f.r.open.Len())
+	}
+}
+
+// TestStateWriteRecoveryAfterARestart: a state-write error stored as open
+// recovers, with the state-write text and the original since, at the first
+// checkpoint of the restarted runner that writes cleanly (US2 scenario 2).
+func TestStateWriteRecoveryAfterARestart(t *testing.T) {
+	tr := &recovery.Tracker{}
+	tr.Open(keySave, recovery.Entry{
+		Scope: recovery.ScopeStep, Check: "health", Since: t0().Add(-time.Hour),
+		Text: "cannot save state: disk full", Telegram: true,
+	})
+	data, err := tr.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := &fakeStore{state: store.State{KV: map[string]string{KVCheckerOpen: data}}}
+	c := newFakeCheck(nil, "ups", reading("ups/main", health.Good, ""))
+	f := newFixture(t, st, checkOf(c))
+
+	f.tick(t)
+
+	want := host + ": CHECKER OK: health: state can be saved again (since 04:00)"
+	if n := countContaining(f.tlg.texts(), want); n != 1 {
+		t.Fatalf("telegram = %q, want one %q", f.tlg.texts(), want)
+	}
+	if f.r.open.Len() != 0 {
+		t.Fatalf("open = %d, want 0", f.r.open.Len())
+	}
+
+	f.next(t)
+	if n := countContaining(f.tlg.texts(), "CHECKER OK"); n != 1 {
+		t.Fatalf("telegram = %q, want no second recovery", f.tlg.texts())
+	}
+	if got := st.state.KV[KVCheckerOpen]; got != "" && got != "{}" {
+		var open map[string]recovery.Entry
+		if open, err = recovery.Decode(got); err != nil || len(open) != 0 {
+			t.Fatalf("stored open set = %q (%v), want it emptied by the next checkpoint", got, err)
+		}
+	}
+}
+
+// TestStateWriteFailureOpensAndRecovers: a reported write failure is open
+// until a clean write, and recovers once, not while the store is degraded.
+func TestStateWriteFailureOpensAndRecovers(t *testing.T) {
+	st := &fakeStore{}
+	c := newFakeCheck(nil, "ups", reading("ups/main", health.Good, ""))
+	f := newFixture(t, st, checkOf(c))
+	f.tick(t)
+
+	st.mu.Lock()
+	st.fail = true
+	st.mu.Unlock()
+	f.next(t)
+	if _, ok := f.r.open.Get(keySave); !ok {
+		t.Fatal("write failure not recorded as open")
+	}
+	f.next(t)
+	if f.r.open.Len() != 1 {
+		t.Fatalf("open = %d, want it kept while degraded", f.r.open.Len())
+	}
+	st.mu.Lock()
+	st.fail = false
+	st.mu.Unlock()
+	f.next(t)
+	if f.r.open.Len() != 0 {
+		t.Fatalf("open = %d, want it recovered by the clean write", f.r.open.Len())
 	}
 }

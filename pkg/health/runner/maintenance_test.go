@@ -274,3 +274,32 @@ func TestFormatHold(t *testing.T) {
 }
 
 var errProbe = errors.New("probe failed")
+
+// The stuck-lock error recovers when the lock is released.
+func TestStuckMaintenanceRecoversWhenFree(t *testing.T) {
+	f := newFixture(t, &fakeStore{})
+	f.maint.held = true
+	f.tick(t)
+	f.holdFor(t, 6*time.Hour+time.Minute, 5*time.Minute)
+
+	if n := countContaining(f.tlg.texts(), stuckText); n != 1 {
+		t.Fatalf("telegram = %q, want one stuck error", f.tlg.texts())
+	}
+	if _, ok := f.r.open.Get(keyMaintenanceStuck); !ok {
+		t.Fatal("no open step entry for the stuck lock")
+	}
+	f.holdFor(t, time.Hour, 5*time.Minute)
+	if n := countContaining(f.tlg.texts(), "CHECKER OK"); n != 0 {
+		t.Fatalf("CHECKER OK while still held: %q", f.tlg.texts())
+	}
+
+	f.maint.held = false
+	f.next(t)
+
+	if n := countContaining(f.tlg.texts(), "CHECKER OK: health: maintenance lock held since 2026-01-02 05:00"); n != 1 {
+		t.Fatalf("CHECKER OK sent %d times, want 1: %q", n, f.tlg.texts())
+	}
+	if f.r.open.Len() != 0 {
+		t.Fatalf("open = %d, want 0", f.r.open.Len())
+	}
+}

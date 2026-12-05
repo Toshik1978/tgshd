@@ -163,18 +163,27 @@ func (r *Runner) restore(ps []Persister, st store.State) {
 }
 
 // persist adds the runner's own state and every persister's state to a
-// checkpoint, raising failures.
+// checkpoint, raising failures. When every persister saved, the open save error
+// recovers (a recovery is delivered at once, the open set is stored by the next
+// checkpoint).
 func (r *Runner) persist(st *store.State) {
-	r.save(r.own, st)
-	r.save(r.opts.Persisters, st)
+	ownOK := r.save(r.own, st)
+	if r.save(r.opts.Persisters, st) && ownOK {
+		r.recoverStep(keyPersist)
+	}
 }
 
 // save adds the state of every persister in ps to a checkpoint, raising
-// failures.
-func (r *Runner) save(ps []Persister, st *store.State) {
+// failures (the key is rate-limited, so only the first of several is sent). It
+// reports whether every persister saved.
+func (r *Runner) save(ps []Persister, st *store.State) bool {
+	ok := true
 	for _, p := range ps {
 		if err := p.Save(st); err != nil {
-			r.CheckerError(keyPersist, "cannot save state: "+err.Error())
+			ok = false
+			r.reportStep(keyPersist, "cannot save state: "+err.Error())
 		}
 	}
+
+	return ok
 }

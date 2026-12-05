@@ -640,3 +640,55 @@ func TestCorruptOpenCheckerErrorsAreACheckerError(t *testing.T) {
 		t.Fatalf("telegram = %q, want the restore failure", f.tlg.texts())
 	}
 }
+
+// TestSaveErrorRecoversWhenEveryPersisterSaves: the save error opens, stays
+// while a persister still fails, and recovers once all saved.
+func TestSaveErrorRecoversWhenEveryPersisterSaves(t *testing.T) {
+	st := &fakeStore{}
+	p := &fakePersister{key: "temps.seen", value: "{}", saveErr: errors.New("encode: bad")}
+	f, _, _ := persistFixture(t, st, p)
+
+	f.tick(t)
+	if _, ok := f.r.open.Get(keyPersist); !ok {
+		t.Fatal("save failure not recorded as open")
+	}
+	f.next(t)
+	if n := countContaining(f.tlg.texts(), "CHECKER OK"); n != 0 {
+		t.Fatalf("telegram = %q, want no recovery while a persister fails", f.tlg.texts())
+	}
+
+	p.saveErr = nil
+	f.next(t)
+	want := host + ": CHECKER OK: health: cannot save state: encode: bad (since 05:00)"
+	if n := countContaining(f.tlg.texts(), want); n != 1 {
+		t.Fatalf("telegram = %q, want one %q", f.tlg.texts(), want)
+	}
+	if f.r.open.Len() != 0 {
+		t.Fatalf("open = %d, want 0", f.r.open.Len())
+	}
+}
+
+// TestRestoreErrorRecoversAfterARestartThatRestores: the restore error is
+// stored as open and recovers when a later Load restores every persister.
+func TestRestoreErrorRecoversAfterARestartThatRestores(t *testing.T) {
+	st := &fakeStore{}
+	bad := &fakePersister{key: "kernel.state", restoreErr: errors.New("decode kernel state: bad json")}
+	f, _, _ := persistFixture(t, st, bad)
+	f.tick(t)
+	if _, ok := f.r.open.Get(KeyRestore); !ok {
+		t.Fatal("restore failure not recorded as open")
+	}
+
+	good := &fakePersister{key: "kernel.state"}
+	f2, _, _ := persistFixture(t, st, good)
+	f2.now = f.now.Add(Tick)
+	f2.tick(t)
+
+	want := host + ": CHECKER OK: health: cannot restore state: decode kernel state: bad json (since 05:00)"
+	if n := countContaining(f2.tlg.texts(), want); n != 1 {
+		t.Fatalf("telegram = %q, want one %q", f2.tlg.texts(), want)
+	}
+	if f2.r.open.Len() != 0 {
+		t.Fatalf("open = %d, want 0", f2.r.open.Len())
+	}
+}

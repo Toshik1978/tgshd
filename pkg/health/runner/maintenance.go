@@ -86,7 +86,10 @@ func (r *Runner) observeMaintenance(c *cycle, held bool) {
 	if m.stuck(c.now, r.opts.MaintenanceMaxHold) {
 		c.fail(keyMaintenanceStuck, fmt.Sprintf("maintenance lock held since %s (more than %s)",
 			m.HeldSince.In(r.opts.Location).Format(heldLayout), formatHold(r.opts.MaintenanceMaxHold)))
+
+		return
 	}
+	c.ok(keyMaintenanceStuck)
 }
 
 // exportMaintenance encodes the observation for kv.
