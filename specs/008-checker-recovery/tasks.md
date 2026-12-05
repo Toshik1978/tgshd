@@ -72,9 +72,9 @@ the channels they went on.
 
 **Independent test**: quickstart scenario 13, plus scenario 1 with the real temps check.
 
-- [ ] T011 [P] [US3] In pkg/host/nvidia/nvidia.go add `ErrDriverMismatch`, returned when the run fails with exit status 18 or stdout/stderr contains "version mismatch" (case-insensitive); other failures append stderr, or stdout when stderr is empty, trimmed and capped at 256 bytes (research R12); tests in pkg/host/nvidia/nvidia_test.go with a fake binary script in `t.TempDir()`
-- [ ] T012 [P] [US3] In pkg/health/check/temps/temps.go add `ErrDriverMismatch`; `applyGPUs` turns it into `health.CheckError{Subject: "gpu", Kind: "driver"}` with the contracts/messages.md text, GPU conditions untouched; tests in pkg/health/check/temps/temps_test.go (key `temps/gpu/driver`, not `temps/run/error`)
-- [ ] T013 [US3] Map `nvidia.ErrDriverMismatch` to `temps.ErrDriverMismatch` in `nvidiaSource.GPUs` in cmd/health_hardware.go; test in cmd/health_hardware_test.go (or the existing hardware adapter test file)
+- [x] T011 [P] [US3] In pkg/host/nvidia/nvidia.go add `ErrDriverMismatch`, returned when the run fails with exit status 18 or stdout/stderr contains "version mismatch" (case-insensitive); other failures append stderr, or stdout when stderr is empty, trimmed and capped at 256 bytes (research R12); tests in pkg/host/nvidia/nvidia_test.go with a fake binary script in `t.TempDir()`
+- [x] T012 [P] [US3] In pkg/health/check/temps/temps.go add `ErrDriverMismatch`; `applyGPUs` turns it into `health.CheckError{Subject: "gpu", Kind: "driver"}` with the contracts/messages.md text, GPU conditions untouched; tests in pkg/health/check/temps/temps_test.go (key `temps/gpu/driver`, not `temps/run/error`)
+- [x] T013 [US3] Map `nvidia.ErrDriverMismatch` to `temps.ErrDriverMismatch` in `nvidiaSource.GPUs` in cmd/health_hardware.go; test in cmd/health_hardware_test.go (or the existing hardware adapter test file)
 
 **Checkpoint**: the incident replays as one mismatch error and one CHECKER OK.
 

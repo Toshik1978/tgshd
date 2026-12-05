@@ -18,6 +18,13 @@ const defaultBinary = "nvidia-smi"
 // (driver present, no GPU visible). An absent nvidia-smi is not this error.
 var ErrNoDevices = errors.New("nvidia-smi: no devices were found")
 
+// ErrDriverMismatch is returned by GPUs when nvidia-smi fails with exit status 18
+// or reports "version mismatch" (kernel driver and user-space library differ).
+var ErrDriverMismatch = errors.New("nvidia-smi: driver/library version mismatch")
+
+// maxDetail caps the nvidia-smi output appended to a failure message.
+const maxDetail = 256
+
 // GPU is one GPU and its core temperature. Celsius is nil when nvidia-smi reports
 // the temperature as unavailable ("[N/A]").
 type GPU struct {
@@ -65,7 +72,10 @@ func (r *Reader) GPUs(ctx context.Context) ([]GPU, error) {
 		if noDevices(err, stdout.String(), stderr.String()) {
 			return nil, ErrNoDevices
 		}
-		if msg := strings.TrimSpace(stderr.String()); msg != "" {
+		if driverMismatch(err, stdout.String(), stderr.String()) {
+			return nil, ErrDriverMismatch
+		}
+		if msg := failureDetail(stdout.String(), stderr.String()); msg != "" {
 			return nil, fmt.Errorf("run %s: %w: %s", r.binary, err, msg)
 		}
 
@@ -86,6 +96,33 @@ func noDevices(err error, stdout, stderr string) bool {
 	const marker = "no devices were found"
 
 	return strings.Contains(strings.ToLower(stdout), marker) || strings.Contains(strings.ToLower(stderr), marker)
+}
+
+// driverMismatch reports whether a failed run is nvidia-smi's driver/library
+// version mismatch: exit status 18, or "version mismatch" on stdout or stderr
+// (case-insensitive).
+func driverMismatch(err error, stdout, stderr string) bool {
+	const marker = "version mismatch"
+
+	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok && exitErr.ExitCode() == 18 {
+		return true
+	}
+
+	return strings.Contains(strings.ToLower(stdout), marker) || strings.Contains(strings.ToLower(stderr), marker)
+}
+
+// failureDetail is stderr, or stdout when stderr is empty, trimmed and capped at
+// maxDetail bytes.
+func failureDetail(stdout, stderr string) string {
+	msg := strings.TrimSpace(stderr)
+	if msg == "" {
+		msg = strings.TrimSpace(stdout)
+	}
+	if len(msg) > maxDetail {
+		msg = strings.TrimSpace(strings.ToValidUTF8(msg[:maxDetail], ""))
+	}
+
+	return msg
 }
 
 // Parse parses nvidia-smi CSV output ("index, name, temperature"). The name may

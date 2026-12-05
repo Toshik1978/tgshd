@@ -55,6 +55,9 @@ type CheckError struct {
 	Subject string
 	Kind    string
 	Err     error
+	// Operator marks Err as already operator-ready text: Error returns it
+	// as is, without the "<Subject>/<Kind>: " prefix. The key is unchanged.
+	Operator bool
 }
 
 // Key returns the checker-error key "<check>/<Subject>/<Kind>", or
@@ -68,6 +71,9 @@ func (e CheckError) Key(check string) string {
 
 // Error implements error. It never includes the check name.
 func (e CheckError) Error() string {
+	if e.Operator && e.Err != nil {
+		return e.Err.Error()
+	}
 	id := e.Kind
 	if e.Subject != "" {
 		id = e.Subject + "/" + e.Kind

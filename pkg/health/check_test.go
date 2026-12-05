@@ -120,3 +120,13 @@ func TestSplitErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckErrorOperatorTextHasNoPrefix(t *testing.T) {
+	ce := CheckError{Subject: "gpu", Kind: "driver", Operator: true, Err: errors.New("down")}
+	if got := ce.Error(); got != "down" {
+		t.Fatalf("Error() = %q, want %q", got, "down")
+	}
+	if got := ce.Key("temps"); got != "temps/gpu/driver" {
+		t.Fatalf("Key() = %q", got)
+	}
+}

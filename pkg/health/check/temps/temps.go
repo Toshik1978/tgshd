@@ -64,6 +64,10 @@ type Sensor struct {
 // ErrNoGPUs is returned by Nvidia.GPUs when the driver reports no GPU at all.
 var ErrNoGPUs = errors.New("no GPUs")
 
+// ErrDriverMismatch is returned by Nvidia.GPUs when the NVIDIA kernel driver
+// and the user-space library disagree, so the GPU stays down until a reboot.
+var ErrDriverMismatch = errors.New("NVIDIA driver/library mismatch: GPU down until reboot")
+
 // GPU is one NVIDIA GPU temperature. Celsius is nil when the GPU reports no reading.
 type GPU struct {
 	Index   int
@@ -333,6 +337,8 @@ func (c *Check) applyGPUs(res *health.CheckResult, now time.Time, gpus []GPU, er
 	switch {
 	case errors.Is(err, ErrNoGPUs):
 		obs, err = c.stoppedGPUs(), nil
+	case errors.Is(err, ErrDriverMismatch):
+		errs = append(errs, health.CheckError{Subject: "gpu", Kind: "driver", Operator: true, Err: ErrDriverMismatch})
 	case err != nil:
 		errs = append(errs, fmt.Errorf("read gpus: %w", err))
 	default:

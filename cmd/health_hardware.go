@@ -269,6 +269,9 @@ func (s nvidiaSource) GPUs(ctx context.Context) ([]temps.GPU, error) {
 	if errors.Is(err, nvidia.ErrNoDevices) {
 		return nil, temps.ErrNoGPUs
 	}
+	if errors.Is(err, nvidia.ErrDriverMismatch) {
+		return nil, fmt.Errorf("%w: %w", temps.ErrDriverMismatch, err)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("nvidia-smi: %w", err)
 	}

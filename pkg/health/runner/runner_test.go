@@ -2781,3 +2781,29 @@ func TestStateWriteFailureOpensAndRecovers(t *testing.T) {
 		t.Fatalf("open = %d, want it recovered by the clean write", f.r.open.Len())
 	}
 }
+
+// The NVIDIA driver/library mismatch reads without the subject/kind prefix, in
+// both the CHECKER ERROR and the CHECKER OK that ends it.
+func TestOperatorTextCheckerErrorRendersWithoutPrefix(t *testing.T) {
+	mismatch := health.CheckResult{Err: health.CheckError{
+		Subject: "gpu", Kind: "driver", Operator: true,
+		Err: errors.New("NVIDIA driver/library mismatch: GPU down until reboot"),
+	}}
+	c := newFakeCheck(nil, "temps", mismatch)
+	f := newFixture(t, &fakeStore{}, checkOf(c))
+	f.tick(t)
+
+	want := host + ": CHECKER ERROR: temps: NVIDIA driver/library mismatch: GPU down until reboot"
+	if got := f.tlg.texts(); !slices.Equal(got, []string{want}) {
+		t.Fatalf("telegram = %q, want %q", got, want)
+	}
+
+	c.set(health.CheckResult{})
+	f.next(t)
+	f.next(t)
+	got := f.tlg.texts()
+	wantOK := host + ": CHECKER OK: temps: NVIDIA driver/library mismatch: GPU down until reboot (since "
+	if len(got) != 2 || !strings.HasPrefix(got[1], wantOK) {
+		t.Fatalf("telegram = %q, want a second message starting %q", got, wantOK)
+	}
+}

@@ -219,6 +219,18 @@ func TestNvidiaSourceMapsNoDevices(t *testing.T) {
 	}
 }
 
+func TestNvidiaSourceMapsDriverMismatch(t *testing.T) {
+	t.Parallel()
+
+	got, err := nvidiaSource{reader: &fakeGPUs{err: nvidia.ErrDriverMismatch}}.GPUs(t.Context())
+	if !errors.Is(err, temps.ErrDriverMismatch) || got != nil {
+		t.Fatalf("GPUs() = %v, %v; want nil and temps.ErrDriverMismatch", got, err)
+	}
+	if !errors.Is(err, nvidia.ErrDriverMismatch) {
+		t.Errorf("original error detail lost: %v", err)
+	}
+}
+
 func TestTemperatureSources(t *testing.T) {
 	t.Parallel()
 

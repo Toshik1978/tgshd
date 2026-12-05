@@ -1151,3 +1151,34 @@ func TestReadDoesNotHoldTheLock(t *testing.T) {
 	close(hw.release)
 	<-ran
 }
+
+func TestDriverMismatchIsItsOwnCheckerError(t *testing.T) {
+	gpu := &fakeGPU{gpus: []temps.GPU{{Index: 0, Name: "gpu", Celsius: new(50.0)}}}
+	c := temps.New(nil, gpu, cfg(), fakeOpen(nil))
+	if res := c.Run(context.Background()); res.Err != nil || len(find(res, "temps/gpu/0")) != 1 {
+		t.Fatalf("first run = %+v", res)
+	}
+
+	gpu.gpus, gpu.err = nil, errors.Join(errors.New("nvidia-smi"), temps.ErrDriverMismatch)
+	res := c.Run(context.Background())
+	ces := health.CheckErrors(res.Err)
+	if len(ces) != 1 || ces[0].Key("temps") != "temps/gpu/driver" {
+		t.Fatalf("checker errors = %+v, want exactly temps/gpu/driver", ces)
+	}
+	if got, want := ces[0].Err.Error(), "NVIDIA driver/library mismatch: GPU down until reboot"; got != want {
+		t.Errorf("text = %q, want %q", got, want)
+	}
+	if got, want := ces[0].Error(), "NVIDIA driver/library mismatch: GPU down until reboot"; got != want {
+		t.Errorf("rendered text = %q, want %q (no subject/kind prefix)", got, want)
+	}
+	if r := find(res, "temps/gpu/0"); len(r) != 0 {
+		t.Errorf("GPU conditions touched: %+v", r)
+	}
+
+	// Another GPU tool failure keeps the run-error key.
+	gpu.err = errors.New("exit status 9")
+	res = c.Run(context.Background())
+	if len(health.CheckErrors(res.Err)) != 0 || res.Err == nil {
+		t.Errorf("other failure = %v, want a plain run error", res.Err)
+	}
+}
