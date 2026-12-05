@@ -172,11 +172,11 @@ func TestCheckerErrorMailFailureKeepsTelegram(t *testing.T) {
 func TestReportTellsWhetherTheCheckerErrorWentOut(t *testing.T) {
 	cf := newCheckerFixture(t, false)
 
-	if !cf.ce.Report("health/store/write", "cannot save state") {
-		t.Fatal("first report = false, want sent")
+	if d := cf.ce.Report("health/store/write", "cannot save state"); d != (Delivery{Telegram: true}) {
+		t.Fatalf("first report = %+v, want Telegram", d)
 	}
-	if cf.ce.Report("health/store/write", "cannot save state") {
-		t.Fatal("rate-limited report = true, want not sent")
+	if d := cf.ce.Report("health/store/write", "cannot save state"); d.Any() {
+		t.Fatalf("rate-limited report = %+v, want not sent", d)
 	}
 }
 
@@ -193,8 +193,8 @@ func TestFailedEmailIsNotReportedAsSent(t *testing.T) {
 		Now:    func() time.Time { return time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC) },
 	})
 
-	if ce.Report("health/store/write", "cannot save state") {
-		t.Fatal("Report = true, want not sent: the only channel failed")
+	if d := ce.Report("health/store/write", "cannot save state"); d.Any() {
+		t.Fatalf("Report = %+v, want not sent: the only channel failed", d)
 	}
 	if got := ce.Drain(); len(got) != 0 {
 		t.Fatalf("recorded %+v, want nothing for an undelivered error", got)
@@ -224,17 +224,19 @@ func TestRecovered(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			cf := newCheckerFixture(t, tt.withMail)
 			cf.mail.fail = tt.mailFail
-			cf.ce.Report("health/store/write", "cannot save state")
+			d := cf.ce.Report("health/store/write", "cannot save state")
 			cf.mail.fail = false
+			d.Telegram = true
+			since := cf.now.Add(-time.Hour)
 
-			cf.ce.Recovered("health/store/write", "state can be saved again")
+			cf.ce.Recovered("health/store/write", "health", "state can be saved again", since, d)
 
 			if got := cf.tlgAd.sentRoutes(); len(got) != 2 ||
 				got[1] != (route.Route{Topic: route.TopicAlerts, Silent: true}) {
 				t.Fatalf("routes = %v, want the CHECKER OK on alerts/silent", got)
 			}
 
-			const ok = "host1.example.org: CHECKER OK: health: state can be saved again"
+			const ok = "host1.example.org: CHECKER OK: health: state can be saved again (since 02:04)"
 			if len(cf.tlg.sent) != 2 || cf.tlg.sent[1] != ok {
 				t.Fatalf("telegram = %q, want the notice after the error", cf.tlg.sent)
 			}
@@ -250,10 +252,35 @@ func TestRecovered(t *testing.T) {
 					t.Fatalf("rate mark %+v kept", m)
 				}
 			}
-			if !cf.ce.Report("health/store/write", "cannot save state") {
+			if !cf.ce.Report("health/store/write", "cannot save state").Any() {
 				t.Fatal("a new error after the recovery was not sent at once")
 			}
 		})
+	}
+}
+
+// TestRecoveredFollowsTheGivenDelivery: only the channels in d are used, and a
+// long first text keeps the Telegram message within 4096 UTF-16 units with the
+// host prefix (FR-019).
+func TestRecoveredFollowsTheGivenDelivery(t *testing.T) {
+	cf := newCheckerFixture(t, true)
+	since := cf.now.Add(-48 * time.Hour)
+
+	cf.ce.Recovered("temps/gpu/driver", "temps", "x", since, Delivery{Email: true})
+	if len(cf.tlg.sent) != 0 || len(cf.mail.bodies) != 1 ||
+		cf.mail.bodies[0] != "host1.example.org: CHECKER OK: temps: x (since 31 Dec 03:04)" {
+		t.Fatalf("telegram = %q, email = %q", cf.tlg.sent, cf.mail.bodies)
+	}
+
+	cf.ce.Recovered("temps/gpu/driver", "temps", strings.Repeat("я", 5000), since, Delivery{Telegram: true})
+	if len(cf.tlg.sent) != 1 || len(cf.mail.bodies) != 1 {
+		t.Fatalf("telegram = %d, email = %d", len(cf.tlg.sent), len(cf.mail.bodies))
+	}
+	if n := utf16Len(cf.tlg.sent[0]); n > 4096 {
+		t.Fatalf("message is %d UTF-16 units, want <= 4096", n)
+	}
+	if !strings.HasPrefix(cf.tlg.sent[0], "host1.example.org: CHECKER OK: temps: ") {
+		t.Fatalf("telegram = %.80q", cf.tlg.sent[0])
 	}
 }
 
@@ -311,10 +338,17 @@ func TestTelegramFailingEmailOnce(t *testing.T) {
 		t.Fatalf("emails = %q before telegram_failing_after", mail.bodies)
 	}
 
+	var gotD Delivery
+	var gotLogged bool
 	for range 11 { // up to 20 minutes.
 		ff.now = ff.now.Add(30 * time.Second)
 		ff.n.Flush(context.Background())
-		ff.ce.TelegramFailing(after)
+		if d, logged := ff.ce.TelegramFailing(after); d.Any() || logged {
+			gotD, gotLogged = d, logged
+		}
+	}
+	if gotD != (Delivery{Email: true}) || gotLogged {
+		t.Fatalf("TelegramFailing = %+v, %v, want the email delivery once", gotD, gotLogged)
 	}
 
 	wantSubject := "host1.example.org: CHECKER ERROR: notify"
@@ -359,8 +393,12 @@ func TestTelegramFailingWithoutMailerIsLogged(t *testing.T) {
 	_ = ff.n.Notify(context.Background(), Message{Kind: KindEvent, Text: "x"})
 	ff.now = ff.now.Add(15 * time.Minute)
 
-	ff.ce.TelegramFailing(15 * time.Minute)
-	ff.ce.TelegramFailing(15 * time.Minute)
+	if d, logged := ff.ce.TelegramFailing(15 * time.Minute); d != (Delivery{}) || !logged {
+		t.Fatalf("TelegramFailing = %+v, %v, want only logged", d, logged)
+	}
+	if d, logged := ff.ce.TelegramFailing(15 * time.Minute); d != (Delivery{}) || logged {
+		t.Fatalf("second call = %+v, %v, want nothing", d, logged)
+	}
 
 	logged := ff.logs.FilterMessageSnippet("Telegram delivery failing since 05:04").All()
 	if len(logged) != 1 || logged[0].Level != zap.ErrorLevel {
@@ -390,8 +428,11 @@ func TestTelegramFailingEmailNotAttemptedIsRetried(t *testing.T) {
 			_ = ff.n.Notify(context.Background(), Message{Kind: KindEvent, Text: "x"})
 			ff.now = ff.now.Add(15 * time.Minute)
 
-			ff.ce.TelegramFailing(15 * time.Minute)
-			ff.ce.TelegramFailing(15 * time.Minute)
+			for range 2 {
+				if d, logged := ff.ce.TelegramFailing(15 * time.Minute); d != (Delivery{}) || logged {
+					t.Fatalf("TelegramFailing = %+v, %v, want nothing went out", d, logged)
+				}
+			}
 			if h := ff.n.TelegramHealth(); h.Reported {
 				t.Fatalf("health = %+v, want the notice still due", h)
 			}

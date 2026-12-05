@@ -17,6 +17,7 @@ import (
 
 	"github.com/Toshik1978/tgshd/pkg/health"
 	"github.com/Toshik1978/tgshd/pkg/health/notify"
+	"github.com/Toshik1978/tgshd/pkg/health/recovery"
 	"github.com/Toshik1978/tgshd/pkg/health/store"
 	"github.com/Toshik1978/tgshd/pkg/telegram/route"
 )
@@ -209,6 +210,10 @@ type Runner struct {
 	// saveReported tells that a state-write failure went out to the operator
 	// and its recovery notice is due; only touched by Do.
 	saveReported bool
+	// saveReportedAt is when that failure was first reported, and
+	// saveDelivery the channels it went out on.
+	saveReportedAt time.Time
+	saveDelivery   notify.Delivery
 
 	// ticking is held by Do and by Checkpoint, so the stop's checkpoint never
 	// runs inside a tick.
@@ -234,6 +239,9 @@ type Runner struct {
 	// tick has probed the lock since start.
 	maint         MaintenanceLock
 	maintObserved bool
+	// open is the set of open checker errors (kv health.checker.open); r.mu
+	// guards its persistence.
+	open *recovery.Tracker
 	// logged are alert-log records made outside a tick's dispatch (clears,
 	// retires, pushes); the next checkpoint takes them.
 	logged []store.Alert
@@ -276,6 +284,7 @@ func New(opts Options) *Runner {
 		ticking: make(chan struct{}, 1),
 
 		unreadSince: make(map[string]time.Time),
+		open:        &recovery.Tracker{},
 	}
 	for i := range opts.Checks {
 		if opts.Checks[i].Name == notify.CheckNetwork {
@@ -1043,8 +1052,10 @@ func (r *Runner) checkpoint(ctx context.Context, c *cycle, loaded bool) error {
 	case saveCtx.Err() != nil:
 		return fmt.Errorf("checkpoint health state: %w", err)
 	default:
-		if r.checker.Report(keySave, "cannot save state: "+err.Error()) {
+		if d := r.checker.Report(keySave, "cannot save state: "+err.Error()); d.Any() {
 			r.saveReported = true
+			r.saveReportedAt = r.opts.Now()
+			r.saveDelivery = d
 		}
 	}
 
@@ -1103,7 +1114,8 @@ func (r *Runner) saveRecovered() {
 		return
 	}
 	r.saveReported = false
-	r.checker.Recovered(keySave, "state can be saved again")
+	r.checker.Recovered(keySave, "health", "state can be saved again", r.saveReportedAt,
+		notify.Delivery{Telegram: true, Email: r.saveDelivery.Email})
 }
 
 // records returns the alert-log records of this tick: clears made since the

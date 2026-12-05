@@ -11,8 +11,12 @@ import (
 	"testing"
 	"time"
 
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
+
 	"github.com/Toshik1978/tgshd/pkg/health"
 	"github.com/Toshik1978/tgshd/pkg/health/notify"
+	"github.com/Toshik1978/tgshd/pkg/health/recovery"
 	"github.com/Toshik1978/tgshd/pkg/health/store"
 )
 
@@ -520,5 +524,119 @@ func TestCorruptDeliveryStateIsACheckerError(t *testing.T) {
 	}
 	if _, ok := st.state.KV[notify.KVChannels]; !ok || st.state.KV[notify.KVChannels] == "{" {
 		t.Fatalf("stored channels = %q, want rewritten from memory", st.state.KV[notify.KVChannels])
+	}
+}
+
+// TestStoredOpenCheckerErrorsAreMergedAndPruned: the open checker errors of
+// kv health.checker.open are restored, those of a check that is no longer
+// configured or older than recovery.MaxAge are dropped (logged at Info), and
+// the next checkpoint stores what is left.
+func TestStoredOpenCheckerErrorsAreMergedAndPruned(t *testing.T) {
+	f0 := newFixture(t, &fakeStore{}, checkOf(newFakeCheck(nil, "kernel", health.CheckResult{})))
+	now := f0.now
+	stored := map[string]recovery.Entry{
+		"kernel/run/error": {
+			Scope: recovery.ScopeCheck,
+			Owner: "kernel",
+			Check: "kernel",
+			Since: now.Add(-time.Hour),
+			Text:  "boom",
+		},
+		"gone/run/error": {
+			Scope: recovery.ScopeCheck,
+			Owner: "gone",
+			Check: "gone",
+			Since: now.Add(-time.Hour),
+			Text:  "x",
+		},
+		"old/step": {
+			Scope: recovery.ScopeStep,
+			Check: "old",
+			Since: now.Add(-recovery.MaxAge - time.Hour),
+			Text:  "x",
+		},
+		"health/step": {Scope: recovery.ScopeStep, Check: "step", Since: now.Add(-time.Hour), Text: "y"},
+	}
+	b, err := json.Marshal(stored)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := &fakeStore{state: store.State{KV: map[string]string{KVCheckerOpen: string(b)}}}
+	f := newFixture(t, st, checkOf(newFakeCheck(nil, "kernel", health.CheckResult{})))
+	core, logs := observer.New(zap.InfoLevel)
+	f.r.opts.Logger = zap.New(core)
+	f.tick(t)
+
+	if _, ok := f.r.open.Get("kernel/run/error"); !ok {
+		t.Fatal("kernel/run/error not restored")
+	}
+	if _, ok := f.r.open.Get("health/step"); !ok {
+		t.Fatal("health/step not restored")
+	}
+	if n := f.r.open.Len(); n != 2 {
+		t.Fatalf("open = %d, want 2", n)
+	}
+	var dropped []string
+	for _, e := range logs.All() {
+		if e.Level == zap.InfoLevel {
+			for _, fld := range e.Context {
+				if fld.Key == "key" {
+					dropped = append(dropped, fld.String)
+				}
+			}
+		}
+	}
+	slices.Sort(dropped)
+	if !slices.Equal(dropped, []string{"gone/run/error", "old/step"}) {
+		t.Fatalf("dropped keys logged = %q", dropped)
+	}
+	got, err := recovery.Decode(st.state.KV[KVCheckerOpen])
+	if err != nil || len(got) != 2 {
+		t.Fatalf("stored open = %q, %v; want the two kept entries", st.state.KV[KVCheckerOpen], err)
+	}
+}
+
+// TestRestoredOpenCheckerErrorsMergeWithMemory: an entry opened before the
+// restore keeps the older entry's text and since, gaining the stored channels.
+func TestRestoredOpenCheckerErrorsMergeWithMemory(t *testing.T) {
+	f := newFixture(t, &fakeStore{}, checkOf(newFakeCheck(nil, "kernel", health.CheckResult{})))
+	f.r.open.Open(
+		"kernel/run/error",
+		recovery.Entry{Scope: recovery.ScopeCheck, Owner: "kernel", Check: "kernel", Since: f.now, Text: "mem"},
+	)
+	var t2 recovery.Tracker
+	t2.Open(
+		"kernel/run/error",
+		recovery.Entry{
+			Scope:    recovery.ScopeCheck,
+			Owner:    "kernel",
+			Check:    "kernel",
+			Since:    f.now.Add(-time.Hour),
+			Text:     "old",
+			Telegram: true,
+		},
+	)
+	stored, err := t2.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.r.restoreCheckerOpen(stored); err != nil {
+		t.Fatal(err)
+	}
+	e, _ := f.r.open.Get("kernel/run/error")
+	if e.Text != "old" || !e.Since.Equal(f.now.Add(-time.Hour)) || !e.Telegram {
+		t.Fatalf("entry = %+v, want the older stored text and since with the stored Telegram channel", e)
+	}
+}
+
+// TestCorruptOpenCheckerErrorsAreACheckerError: an undecodable value is a
+// restore failure.
+func TestCorruptOpenCheckerErrorsAreACheckerError(t *testing.T) {
+	st := &fakeStore{state: store.State{KV: map[string]string{KVCheckerOpen: "{"}}}
+	f := newFixture(t, st, checkOf(newFakeCheck(nil, "kernel", health.CheckResult{})))
+	f.tick(t)
+
+	if got := countContaining(f.tlg.texts(), "cannot restore state: restore "+KVCheckerOpen); got != 1 {
+		t.Fatalf("telegram = %q, want the restore failure", f.tlg.texts())
 	}
 }

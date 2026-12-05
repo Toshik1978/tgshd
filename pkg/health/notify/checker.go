@@ -68,10 +68,17 @@ type CheckerErrors struct {
 	// warnedSince is the start of the Telegram failure whose notice was
 	// logged, so retries of its email do not log it again.
 	warnedSince time.Time
-	// emailed are the keys whose checker error went out by email, so their
-	// recovery notice goes by email too (Recovered).
-	emailed map[string]bool
 }
+
+// Delivery tells which channels a checker error went out on: handed to the
+// notifier for Telegram, delivered by email.
+type Delivery struct {
+	Telegram bool
+	Email    bool
+}
+
+// Any reports whether the error went out on any channel.
+func (d Delivery) Any() bool { return d.Telegram || d.Email }
 
 // NewCheckerErrors creates a CheckerErrors.
 func NewCheckerErrors(opts CheckerOptions) *CheckerErrors {
@@ -87,7 +94,7 @@ func NewCheckerErrors(opts CheckerOptions) *CheckerErrors {
 		opts.Location = time.Local //nolint:gosmopolitan // "since" times are shown in the host's wall-clock time
 	}
 
-	return &CheckerErrors{opts: opts, emailed: make(map[string]bool)}
+	return &CheckerErrors{opts: opts}
 }
 
 // CheckerError reports an error under key ("check/subject/kind"). It is always
@@ -98,12 +105,12 @@ func (c *CheckerErrors) CheckerError(key, text string) {
 	c.Report(key, text)
 }
 
-// Report is CheckerError that tells whether the error went out on a channel:
+// Report is CheckerError that tells on which channels the error went out:
 // handed to the notifier for Telegram (which queues and retries it), or
-// delivered by email; not when its rate limit held it back or its email
-// failed. Only such an error is recorded for Drain. The message is labelled
+// delivered by email; a channel is not set when its rate limit held it back or
+// its email failed. Only an error that went out is recorded for Drain. The message is labelled
 // with the first segment of key; ReportCheck names the check.
-func (c *CheckerErrors) Report(key, text string) bool {
+func (c *CheckerErrors) Report(key, text string) Delivery {
 	check, _, _ := strings.Cut(key, "/")
 
 	return c.ReportCheck(check, key, text)
@@ -112,7 +119,7 @@ func (c *CheckerErrors) Report(key, text string) bool {
 // ReportCheck is Report labelled with check, the whole check name (e.g.
 // "command/backup"), so that errors of checks sharing a first key
 // segment are told apart.
-func (c *CheckerErrors) ReportCheck(check, key, text string) bool {
+func (c *CheckerErrors) ReportCheck(check, key, text string) Delivery {
 	now := c.opts.Now()
 
 	c.opts.Logger.Warn("checker error", zap.String("check", check), zap.String("key", key), zap.String("text", text))
@@ -120,10 +127,10 @@ func (c *CheckerErrors) ReportCheck(check, key, text string) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), checkerTimeout)
 	defer cancel()
 
-	sent := false
+	var d Delivery
 
 	if c.opts.Notifier != nil && c.opts.Marks.Allow(key, ChannelTelegram, now, CheckerErrorWindow) {
-		sent = true
+		d.Telegram = true
 
 		_ = c.opts.Notifier.Notify(ctx, Message{
 			Kind:  KindEvent,
@@ -136,29 +143,30 @@ func (c *CheckerErrors) ReportCheck(check, key, text string) bool {
 
 	if c.opts.Mailer != nil && c.opts.Marks.Allow(key, ChannelEmail, now, CheckerErrorWindow) {
 		delivered, attempted := c.mail(ctx, key, check, text)
-		if delivered {
-			sent = true
-		}
+		d.Email = delivered
 		if !attempted {
 			c.opts.Marks.Revert(key, ChannelEmail, now)
 		}
 	}
 
-	if sent {
+	if d.Any() {
 		c.mu.Lock()
 		c.recorded = append(c.recorded, CheckerAlert{At: now, Check: check, Key: key, Text: text})
 		c.mu.Unlock()
 	}
 
-	return sent
+	return d
 }
 
 // Recovered sends the one "CHECKER OK" notice that the checker error under
-// key is over (e.g. FR-032): by Telegram, and by email when the error went
-// out by email. It gives back the key's rate marks, so a new error is
-// reported at once. It is logged, and not recorded for Drain.
-func (c *CheckerErrors) Recovered(key, text string) {
-	check, _, _ := strings.Cut(key, "/")
+// key is over: "<check>: <text> (since <since>)", where since is when the error
+// was first reported. It goes silently to the Alerts topic when d.Telegram, and
+// by email when d.Email, the channels the error itself went out on. It gives
+// back the key's rate marks, so a new error is reported at once. It is always
+// logged, and not recorded for Drain.
+func (c *CheckerErrors) Recovered(key, check, text string, since time.Time, d Delivery) {
+	now := c.opts.Now()
+	text += " (since " + formatSince(since.In(c.opts.Location), now) + ")"
 
 	c.opts.Logger.Info("checker ok", zap.String("check", check), zap.String("key", key), zap.String("text", text))
 
@@ -167,15 +175,11 @@ func (c *CheckerErrors) Recovered(key, text string) {
 			c.opts.Marks.Revert(m.Key, m.Channel, m.LastSentAt)
 		}
 	}
-	c.mu.Lock()
-	byEmail := c.emailed[key]
-	delete(c.emailed, key)
-	c.mu.Unlock()
 
 	ctx, cancel := context.WithTimeout(context.Background(), checkerTimeout)
 	defer cancel()
 
-	if c.opts.Notifier != nil {
+	if d.Telegram && c.opts.Notifier != nil {
 		_ = c.opts.Notifier.Notify(ctx, Message{
 			Kind:  KindEvent,
 			Check: check,
@@ -186,7 +190,7 @@ func (c *CheckerErrors) Recovered(key, text string) {
 		})
 	}
 
-	if byEmail && c.opts.Mailer != nil {
+	if d.Email && c.opts.Mailer != nil {
 		if err := c.sendMail(ctx, recoveredLabel, check, text); err != nil {
 			c.opts.Logger.Warn("checker ok email not sent", zap.String("key", key), zap.Error(err))
 		}
@@ -201,16 +205,18 @@ func (c *CheckerErrors) Recovered(key, text string) {
 // reported, so it is not repeated while it lasts; an email that did not go
 // out, for any reason, leaves it due for the next call and is not recorded.
 // The notice is logged once per failure, not on every retry. The runner calls
-// it after each tick's deliveries.
-func (c *CheckerErrors) TelegramFailing(after time.Duration) {
+// it after each tick's deliveries. It returns the Delivery of the notice and
+// whether it was only logged (no mailer); when nothing went out this call (not
+// due, or the email failed) it returns the zero Delivery and false.
+func (c *CheckerErrors) TelegramFailing(after time.Duration) (d Delivery, logged bool) {
 	if c.opts.Notifier == nil {
-		return
+		return Delivery{}, false
 	}
 
 	now := c.opts.Now()
 	h := c.opts.Notifier.TelegramHealth()
 	if !h.NoticeDue(now, after) {
-		return
+		return Delivery{}, false
 	}
 
 	const check = telegramFailingCheck
@@ -220,7 +226,7 @@ func (c *CheckerErrors) TelegramFailing(after time.Duration) {
 		c.opts.Logger.Error(text, zap.String("check", check), zap.String("key", TelegramFailingKey))
 		c.opts.Notifier.MarkTelegramReported(h.FailingSince)
 
-		return
+		return Delivery{}, true
 	}
 
 	firstTry := c.firstTelegramTry(h.FailingSince)
@@ -237,7 +243,7 @@ func (c *CheckerErrors) TelegramFailing(after time.Duration) {
 			c.opts.Logger.Warn("checker error email not sent", zap.String("key", TelegramFailingKey), zap.Error(err))
 		}
 
-		return
+		return Delivery{}, false
 	}
 
 	c.opts.Notifier.MarkTelegramReported(h.FailingSince)
@@ -245,6 +251,8 @@ func (c *CheckerErrors) TelegramFailing(after time.Duration) {
 	c.mu.Lock()
 	c.recorded = append(c.recorded, CheckerAlert{At: now, Check: check, Key: TelegramFailingKey, Text: text})
 	c.mu.Unlock()
+
+	return Delivery{Email: true}, false
 }
 
 // Drain returns the checker errors sent since the last call, for the runner to
@@ -285,9 +293,6 @@ func (c *CheckerErrors) mail(ctx context.Context, key, check, text string) (deli
 
 		return false, !errors.Is(err, ErrNotSent)
 	}
-	c.mu.Lock()
-	c.emailed[key] = true
-	c.mu.Unlock()
 
 	return true, true
 }

@@ -3,14 +3,19 @@ package runner
 import (
 	"fmt"
 
+	"go.uber.org/zap"
+
 	"github.com/Toshik1978/tgshd/pkg/health/notify"
+	"github.com/Toshik1978/tgshd/pkg/health/recovery"
 	"github.com/Toshik1978/tgshd/pkg/health/store"
 )
 
 const (
 	// KeyRestore is the checker error of a persister that cannot restore.
 	KeyRestore = "health/state/restore"
-	keyPersist = "health/state/save"
+	// KVCheckerOpen is the kv key of the open checker errors.
+	KVCheckerOpen = "health.checker.open"
+	keyPersist    = "health/state/save"
 )
 
 // Persister keeps a check's own state (e.g. drive baselines, a log cursor) in
@@ -97,10 +102,54 @@ func deliveryPersisters(n *notify.Notifier) []Persister {
 // state, then the maintenance-lock observation, so the stuck limit (FR-027)
 // keeps its clock across a restart.
 func ownPersisters(r *Runner) []Persister {
-	return append(deliveryPersisters(r.notifier), KVPersister{
-		Key:   KVMaintenance,
-		State: kvFuncs{export: r.exportMaintenance, restore: r.restoreMaintenance},
-	})
+	return append(deliveryPersisters(r.notifier),
+		KVPersister{
+			Key:   KVMaintenance,
+			State: kvFuncs{export: r.exportMaintenance, restore: r.restoreMaintenance},
+		},
+		KVPersister{
+			Key:   KVCheckerOpen,
+			State: kvFuncs{export: r.exportCheckerOpen, restore: r.restoreCheckerOpen},
+		})
+}
+
+// exportCheckerOpen encodes the open checker errors for kv.
+func (r *Runner) exportCheckerOpen() (string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	data, err := r.open.Encode()
+	if err != nil {
+		return "", fmt.Errorf("encode open checker errors: %w", err)
+	}
+
+	return data, nil
+}
+
+// restoreCheckerOpen merges the stored open checker errors into memory, then
+// drops those of a check no longer configured or open longer than
+// recovery.MaxAge, logging each dropped key.
+func (r *Runner) restoreCheckerOpen(data string) error {
+	stored, err := recovery.Decode(data)
+	if err != nil {
+		return fmt.Errorf("decode open checker errors: %w", err)
+	}
+
+	configured := make(map[string]bool, len(r.opts.Checks))
+	for i := range r.opts.Checks {
+		configured[r.opts.Checks[i].Name] = true
+	}
+
+	r.mu.Lock()
+	r.open.Restore(stored)
+	dropped := r.open.Prune(func(owner string) bool { return configured[owner] }, r.opts.Now(), recovery.MaxAge)
+	r.mu.Unlock()
+
+	for _, key := range dropped {
+		r.opts.Logger.Info("dropped a stale open checker error", zap.String("key", key))
+	}
+
+	return nil
 }
 
 // restore hands the loaded state to every persister in ps and keeps the
