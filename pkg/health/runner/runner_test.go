@@ -18,6 +18,7 @@ import (
 	"github.com/Toshik1978/tgshd/pkg/health"
 	"github.com/Toshik1978/tgshd/pkg/health/config"
 	"github.com/Toshik1978/tgshd/pkg/health/notify"
+	"github.com/Toshik1978/tgshd/pkg/health/recovery"
 	"github.com/Toshik1978/tgshd/pkg/health/store"
 	"github.com/Toshik1978/tgshd/pkg/telegram/route"
 )
@@ -2292,5 +2293,355 @@ func TestRestoredWaitingConditionResolvesOnSchedule(t *testing.T) {
 
 	if got := f2.tlg.texts(); countContaining(got, "RESOLVED: on battery") != 1 {
 		t.Fatalf("telegram = %q, want one RESOLVED after resolve_after", got)
+	}
+}
+
+// apply records which checks completed in the tick and the checker-error keys
+// they raised or held back; a run that hit the tick deadline did not complete.
+func TestApplyRecordsCompletedChecksAndPresentKeys(t *testing.T) {
+	budget := tickDeadlineError{budget: time.Minute}
+	held := health.Reading{Key: "command/port", Verdict: health.Unknown, Transient: true, Text: "timed out"}
+	unread := health.Reading{Key: "command/disk", Verdict: health.Unknown, Text: "gone"}
+
+	tests := []struct {
+		name      string
+		threshold time.Duration
+		res       health.CheckResult
+		wantRan   bool
+		wantKeys  []string
+		wantErrs  []string
+	}{
+		{name: "clean run", wantRan: true},
+		{
+			name: "plain error", res: health.CheckResult{Err: errors.New("boom")},
+			wantRan: true, wantKeys: []string{"command/run/error"}, wantErrs: []string{"command/run/error"},
+		},
+		{
+			name: "keyed errors",
+			res: health.CheckResult{Err: errors.Join(
+				health.CheckError{Subject: "a", Kind: "x", Err: errors.New("1")},
+				health.CheckError{Subject: "b", Kind: "y", Err: errors.New("2")},
+			)},
+			wantRan:  true,
+			wantKeys: []string{"command/a/x", "command/b/y"},
+			wantErrs: []string{"command/a/x", "command/b/y"},
+		},
+		{
+			name: "unreadable reading", res: health.CheckResult{Readings: []health.Reading{unread}},
+			wantRan: true, wantKeys: []string{"command/disk/unreadable"}, wantErrs: []string{"command/disk/unreadable"},
+		},
+		{
+			name:      "held unreadable reading",
+			threshold: time.Hour,
+			res:       health.CheckResult{Readings: []health.Reading{held}},
+			wantRan:   true,
+			wantKeys:  []string{"command/port/unreadable"},
+		},
+		{name: "tick deadline", res: health.CheckResult{Err: budget}},
+		{
+			name: "tick deadline started",
+			res:  health.CheckResult{Err: tickDeadlineError{started: true, budget: time.Minute}},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			chk := health.Check{Name: "command", Interval: Tick, Threshold: tc.threshold}
+			f := newFixture(t, &fakeStore{}, chk)
+			c := &cycle{now: t0()}
+			f.r.apply(c, chk, tc.res)
+
+			keys, ran := c.ran["command"]
+			if ran != tc.wantRan {
+				t.Fatalf("ran = %v, want %v", ran, tc.wantRan)
+			}
+			if got := slices.Sorted(maps.Keys(keys)); !slices.Equal(got, tc.wantKeys) {
+				t.Fatalf("present keys = %q, want %q", got, tc.wantKeys)
+			}
+			errKeys := make([]string, 0, len(c.errs))
+			for _, e := range c.errs {
+				if e.scope != recovery.ScopeCheck || e.owner != "command" {
+					t.Fatalf("error %+v: want scope check, owner command", e)
+				}
+				errKeys = append(errKeys, e.key)
+			}
+			slices.Sort(errKeys)
+			if !slices.Equal(errKeys, tc.wantErrs) {
+				t.Fatalf("raised keys = %q, want %q", errKeys, tc.wantErrs)
+			}
+		})
+	}
+}
+
+// The single-check overrun is a checker error of the check's scope; the
+// check did not complete. Several overruns are one runner-level error.
+func TestRaiseOverrunsScope(t *testing.T) {
+	f := newFixture(t, &fakeStore{}, health.Check{Name: "a", Interval: Tick})
+	c := &cycle{now: t0()}
+	f.r.apply(c, health.Check{Name: "a"}, health.CheckResult{Err: tickDeadlineError{budget: time.Minute}})
+	f.r.raiseOverruns(c)
+	if len(c.errs) != 1 || c.errs[0].scope != recovery.ScopeCheck || c.errs[0].owner != "a" ||
+		c.errs[0].key != "a/run/error" {
+		t.Fatalf("errs = %+v, want one check-scoped a/run/error", c.errs)
+	}
+	if _, ran := c.ran["a"]; ran {
+		t.Fatalf("ran = %v, want a not completed", c.ran)
+	}
+}
+
+// failingRun is a check result with the plain checker error of one run.
+func failingRun() health.CheckResult { return health.CheckResult{Err: errors.New("boom")} }
+
+// cleanRun is a check result with no checker error.
+func cleanRun() health.CheckResult { return health.CheckResult{} }
+
+func TestCheckerErrorRecoversAfterTwoCleanRuns(t *testing.T) {
+	c := newFakeCheck(nil, "kernel", failingRun())
+	f := newFixture(t, &fakeStore{}, checkOf(c))
+	f.tick(t)
+
+	e, ok := f.r.open.Get("kernel/run/error")
+	if !ok || e.Scope != recovery.ScopeCheck || e.Owner != "kernel" || !e.Telegram || e.Emailed {
+		t.Fatalf("open entry = %+v, %v; want a check-scope entry of kernel sent by Telegram", e, ok)
+	}
+
+	c.set(cleanRun())
+	f.next(t)
+	if n := countContaining(f.tlg.texts(), "CHECKER OK"); n != 0 {
+		t.Fatalf("CHECKER OK after one clean run: %q", f.tlg.texts())
+	}
+	f.next(t)
+	f.next(t)
+
+	if n := countContaining(f.tlg.texts(), "CHECKER OK: kernel: boom (since "); n != 1 {
+		t.Fatalf("CHECKER OK sent %d times in %q, want 1", n, f.tlg.texts())
+	}
+	if f.r.open.Len() != 0 {
+		t.Fatalf("open = %d, want 0", f.r.open.Len())
+	}
+}
+
+func TestSkippedTicksLeaveRecoveryProgressUnchanged(t *testing.T) {
+	tests := []struct {
+		name string
+		// skip makes the next tick one in which the check does not complete.
+		skip func(f *fixture, c *fakeCheck, chk *health.Check)
+	}{
+		{"overran", func(_ *fixture, c *fakeCheck, _ *health.Check) {
+			c.set(health.CheckResult{Err: tickDeadlineError{started: true}})
+		}},
+		{"paused in a quiet window", func(f *fixture, _ *fakeCheck, _ *health.Check) { f.maint.held = true }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newFakeCheck(nil, "kernel", failingRun())
+			chk := checkOf(c)
+			chk.PauseInQuiet = true
+			f := newFixture(t, &fakeStore{}, chk)
+			f.tick(t)
+
+			c.set(cleanRun())
+			f.next(t)
+			if e, _ := f.r.open.Get("kernel/run/error"); e.Clean != 1 {
+				t.Fatalf("clean = %d, want 1", e.Clean)
+			}
+
+			tt.skip(f, c, &chk)
+			f.next(t)
+			e, ok := f.r.open.Get("kernel/run/error")
+			if !ok || e.Clean != 1 {
+				t.Fatalf("after the skipped tick entry = %+v, %v; want clean still 1", e, ok)
+			}
+
+			f.maint.held = false
+			c.set(cleanRun())
+			f.next(t)
+			if n := countContaining(f.tlg.texts(), "CHECKER OK"); n != 1 {
+				t.Fatalf("CHECKER OK = %d in %q, want 1 on the second clean run", n, f.tlg.texts())
+			}
+		})
+	}
+}
+
+func TestNotDueTickLeavesRecoveryProgressUnchanged(t *testing.T) {
+	c := newFakeCheck(nil, "kernel", failingRun())
+	chk := checkOf(c)
+	chk.Interval = 2 * Tick
+	f := newFixture(t, &fakeStore{}, chk)
+	f.tick(t)
+
+	c.set(cleanRun())
+	f.now = f.now.Add(2 * Tick)
+	f.tick(t)
+	f.next(t) // not due: the check does not run
+	if c.count() != 2 {
+		t.Fatalf("runs = %d, want 2 (the third tick is not due)", c.count())
+	}
+	if e, _ := f.r.open.Get("kernel/run/error"); e.Clean != 1 {
+		t.Fatalf("clean = %d, want 1 after the not-due tick", e.Clean)
+	}
+}
+
+func TestPartialFailureKeepsTheFailingKeyOpenOnly(t *testing.T) {
+	two := errors.Join(
+		health.CheckError{Subject: "a", Kind: "lost", Err: errors.New("lost a")},
+		health.CheckError{Subject: "b", Kind: "lost", Err: errors.New("lost b")},
+	)
+	c := newFakeCheck(nil, "disks", health.CheckResult{Err: two})
+	f := newFixture(t, &fakeStore{}, checkOf(c))
+	f.tick(t)
+
+	c.set(health.CheckResult{Err: health.CheckError{Subject: "b", Kind: "lost", Err: errors.New("lost b")}})
+	f.next(t)
+	f.next(t)
+
+	tlg := f.tlg.texts()
+	if countContaining(tlg, "CHECKER OK: disks: a/lost: lost a") != 1 || countContaining(tlg, "CHECKER OK") != 1 {
+		t.Fatalf("telegram = %q, want one CHECKER OK for key a only", tlg)
+	}
+	if _, ok := f.r.open.Get("disks/b/lost"); !ok || f.r.open.Len() != 1 {
+		t.Fatalf("open = %d, want only disks/b/lost", f.r.open.Len())
+	}
+}
+
+func TestRateHeldRepeatKeepsTheErrorOpen(t *testing.T) {
+	c := newFakeCheck(nil, "kernel", failingRun())
+	f := newFixture(t, &fakeStore{}, checkOf(c))
+	f.tick(t)
+
+	c.set(cleanRun())
+	f.next(t)
+	c.set(failingRun())
+	f.next(t) // rate-held: not sent again, but present
+	if n := countContaining(f.tlg.texts(), "CHECKER ERROR"); n != 1 {
+		t.Fatalf("checker errors = %d, want 1 (rate limited)", n)
+	}
+	e, ok := f.r.open.Get("kernel/run/error")
+	if !ok || e.Clean != 0 {
+		t.Fatalf("entry = %+v, %v; want open with progress reset", e, ok)
+	}
+
+	c.set(cleanRun())
+	f.next(t)
+	if n := countContaining(f.tlg.texts(), "CHECKER OK"); n != 0 {
+		t.Fatalf("CHECKER OK after a single clean run: %q", f.tlg.texts())
+	}
+}
+
+func TestEmailedCheckerErrorRecoversByEmail(t *testing.T) {
+	c := newFakeCheck(nil, "kernel", failingRun())
+	mailer := &fakeMailer{}
+	f := mailFixture(t, &fakeStore{}, mailer, checkOf(c))
+	f.tick(t)
+
+	e, _ := f.r.open.Get("kernel/run/error")
+	if !e.Emailed || !e.Telegram {
+		t.Fatalf("entry = %+v, want sent by Telegram and email", e)
+	}
+	c.set(cleanRun())
+	f.next(t)
+	f.next(t)
+
+	if n := countContaining(mailer.bodies, "CHECKER OK: kernel: boom"); n != 1 {
+		t.Fatalf("recovery mails = %d in %q, want 1", n, mailer.bodies)
+	}
+}
+
+func TestRecurrenceAfterRecoveryIsSentAtOnce(t *testing.T) {
+	c := newFakeCheck(nil, "kernel", failingRun())
+	f := newFixture(t, &fakeStore{}, checkOf(c))
+	f.tick(t)
+
+	c.set(cleanRun())
+	f.next(t)
+	f.next(t)
+	c.set(failingRun())
+	f.next(t)
+
+	if n := countContaining(f.tlg.texts(), "CHECKER ERROR: kernel: boom"); n != 2 {
+		t.Fatalf("checker errors = %d in %q, want 2 (recurrence not rate limited)", n, f.tlg.texts())
+	}
+	if _, ok := f.r.open.Get("kernel/run/error"); !ok {
+		t.Fatal("recurrence did not open the error again")
+	}
+}
+
+// restarted is a new runner over the same store, mailer and check, one tick
+// after f: a daemon restart.
+func restarted(t *testing.T, f *fixture, mailer *fakeMailer, c *fakeCheck) *fixture {
+	t.Helper()
+
+	f2 := mailFixture(t, f.st, mailer, checkOf(c))
+	f2.now = f.now.Add(Tick)
+
+	return f2
+}
+
+func TestRestartKeepsTheCheckerErrorOpenUntilItRecovers(t *testing.T) {
+	tests := []struct {
+		name string
+		// cleanBeforeRestart is the clean runs done before the restart.
+		cleanBeforeRestart int
+	}{
+		{"restart right after the error", 0},
+		{"restart between the first and second clean run", 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			st := &fakeStore{}
+			mailer := &fakeMailer{}
+			c := newFakeCheck(nil, "kernel", failingRun())
+			f1 := mailFixture(t, st, mailer, checkOf(c))
+			f1.tick(t)
+			c.set(cleanRun())
+			for range tt.cleanBeforeRestart {
+				f1.next(t)
+			}
+
+			f2 := restarted(t, f1, mailer, c)
+			remaining := 2 - tt.cleanBeforeRestart
+			for i := range remaining {
+				f2.tick(t)
+				if i < remaining-1 {
+					if n := countContaining(f2.tlg.texts(), "CHECKER OK"); n != 0 {
+						t.Fatalf("CHECKER OK before the second clean run: %q", f2.tlg.texts())
+					}
+					f2.now = f2.now.Add(Tick)
+				}
+			}
+
+			if n := countContaining(f2.tlg.texts(), "CHECKER OK: kernel: boom (since "); n != 1 {
+				t.Fatalf("CHECKER OK = %d in %q, want 1", n, f2.tlg.texts())
+			}
+			if n := countContaining(mailer.bodies, "CHECKER OK: kernel: boom"); n != 1 {
+				t.Fatalf("recovery mails = %d in %q, want 1", n, mailer.bodies)
+			}
+			if f2.r.open.Len() != 0 {
+				t.Fatalf("open = %d, want 0", f2.r.open.Len())
+			}
+		})
+	}
+}
+
+func TestRestartPrunesTheCheckerErrorOfARemovedCheckWithoutAMessage(t *testing.T) {
+	st := &fakeStore{}
+	temps := newFakeCheck(nil, "temps", failingRun())
+	f1 := newFixture(t, st, checkOf(temps))
+	f1.tick(t)
+	if f1.r.open.Len() != 1 {
+		t.Fatalf("open = %d, want the temps error", f1.r.open.Len())
+	}
+
+	kernel := newFakeCheck(nil, "kernel", cleanRun())
+	f2 := newFixture(t, st, checkOf(kernel))
+	f2.now = f1.now.Add(Tick)
+	f2.tick(t)
+	f2.next(t)
+	f2.next(t)
+
+	if f2.r.open.Len() != 0 {
+		t.Fatalf("open = %d, want the removed check's entry pruned", f2.r.open.Len())
+	}
+	if n := countContaining(f2.tlg.texts(), "CHECKER OK"); n != 0 {
+		t.Fatalf("telegram = %q, want no recovery message for a removed check", f2.tlg.texts())
 	}
 }

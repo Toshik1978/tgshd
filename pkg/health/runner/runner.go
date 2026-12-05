@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -240,7 +241,7 @@ type Runner struct {
 	maint         MaintenanceLock
 	maintObserved bool
 	// open is the set of open checker errors (kv health.checker.open); r.mu
-	// guards its persistence.
+	// guards all access to open.
 	open *recovery.Tracker
 	// logged are alert-log records made outside a tick's dispatch (clears,
 	// retires, pushes); the next checkpoint takes them.
@@ -262,6 +263,9 @@ type cycle struct {
 	samples []store.SampleRow
 	fixes   []Fix
 	errs    []checkerErr
+	// ran maps each check that completed a run this tick (its run did not hit
+	// the tick deadline) to the checker-error keys it has, sent or held back.
+	ran map[string]map[string]bool
 	// overruns are the checks that ran out of the tick deadline, as check
 	// name and error text; raiseOverruns reports them.
 	overruns [][2]string
@@ -623,18 +627,23 @@ func (r *Runner) tick(ctx context.Context) error {
 		r.runWeekly(sendCtx, c)
 	}
 	r.raise(c)
+	r.recoverChecks(c)
 	r.noticeTelegramFailing()
 	// After this tick's RESOLVEDs went out, a key whose condition ended
 	// without one (good again after a reopen), or a stored key of such a
 	// condition, leaves the SMS-sent set before it is saved.
 	r.notifier.ForgetEnded(func(key string) bool { return !r.bad(key) })
 	err := r.checkpoint(ctx, c, loaded)
-
-	r.mu.Lock()
-	r.lastCycle = c.now
-	r.mu.Unlock()
+	r.setLastCycle(c.now)
 
 	return err
+}
+
+// setLastCycle records the start of the last finished tick.
+func (r *Runner) setLastCycle(now time.Time) {
+	r.mu.Lock()
+	r.lastCycle = now
+	r.mu.Unlock()
 }
 
 // beginSends starts the tick's delivery budget (boundSends), then raises the
@@ -892,6 +901,9 @@ func (r *Runner) runOne(tickCtx context.Context, idx int) health.CheckResult {
 // changes no state.
 func (r *Runner) apply(c *cycle, chk health.Check, res health.CheckResult) {
 	res.Readings = r.dropRetired(chk.Name, res.Readings)
+	if de := (tickDeadlineError{}); !errors.As(res.Err, &de) {
+		c.complete(chk.Name)
+	}
 	r.failErr(c, chk.Name, res.Err)
 	for _, rd := range res.Readings {
 		if rd.Kind != health.State {
@@ -907,6 +919,8 @@ func (r *Runner) apply(c *cycle, chk health.Check, res health.CheckResult) {
 			text = rd.Key + " could not be read"
 		}
 		if r.holdUnreadable(c.now, chk, rd, text) {
+			c.present(chk.Name, rd.Key+"/unreadable")
+
 			continue
 		}
 		c.failCheck(chk.Name, rd.Key+"/unreadable", text)
@@ -1008,10 +1022,56 @@ func (r *Runner) dispatch(ctx context.Context, c *cycle) {
 	}
 }
 
+// raise reports the tick's checker errors. A check-scoped error that went out
+// on a channel is recorded as open, so a later CHECKER OK can follow it.
 func (r *Runner) raise(c *cycle) {
 	for _, e := range c.errs {
-		r.checker.ReportCheck(e.check, e.key, e.text)
+		d := r.checker.ReportCheck(e.check, e.key, e.text)
+		if e.scope != recovery.ScopeCheck || !d.Any() {
+			continue
+		}
+		r.mu.Lock()
+		r.open.Open(e.key, recovery.Entry{
+			Scope: e.scope, Owner: e.owner, Check: e.check, Since: c.now, Text: e.text,
+			Telegram: d.Telegram, Emailed: d.Email,
+		})
+		r.mu.Unlock()
 	}
+}
+
+// recoverChecks counts the tick's completed runs towards the recovery of the
+// open check-scoped errors and delivers the CHECKER OK of each that recovered.
+// A check that did not complete a run this tick (not due, paused, still
+// running, skipped or overran) is not in c.ran and keeps its progress.
+func (r *Runner) recoverChecks(c *cycle) {
+	if len(c.ran) == 0 {
+		return
+	}
+	resolveAfter := make(map[string]time.Duration, len(r.opts.Checks))
+	for i := range r.opts.Checks {
+		resolveAfter[r.opts.Checks[i].Name] = r.opts.Checks[i].ResolveAfter
+	}
+
+	var recovered []recovery.Recovery
+	r.mu.Lock()
+	for check, present := range c.ran {
+		recovered = append(recovered, r.open.Run(check, present, c.now, resolveAfter[check])...)
+	}
+	r.mu.Unlock()
+
+	// Order the notices by key whichever order the map was walked in.
+	slices.SortFunc(recovered, func(a, b recovery.Recovery) int { return strings.Compare(a.Key, b.Key) })
+	for i := range recovered {
+		r.deliverRecovery(&recovered[i])
+	}
+}
+
+// deliverRecovery sends the CHECKER OK of one recovered checker error, on the
+// channels the error went out on. It is the one place a recovery is delivered;
+// the caller has removed the entry from r.open and does not hold r.mu.
+func (r *Runner) deliverRecovery(rec *recovery.Recovery) {
+	e := rec.Entry
+	r.checker.Recovered(rec.Key, e.Check, e.Text, e.Since, notify.Delivery{Telegram: e.Telegram, Email: e.Emailed})
 }
 
 // checkpoint hands the full snapshots and the pending records to the store.
@@ -1185,17 +1245,42 @@ func (r *Runner) logDrop(m notify.QueuedMessage) {
 // checkerErr is a checker error raised in a tick; check labels its message.
 type checkerErr struct {
 	check, key, text string
+	// scope and owner say what recovers the error: a check-scoped error (owner
+	// is the check's name) recovers with clean runs of that check; the zero
+	// scope is a runner-level error.
+	scope recovery.Scope
+	owner string
+}
+
+// complete records that check completed a run this tick.
+func (c *cycle) complete(check string) {
+	if c.ran == nil {
+		c.ran = make(map[string]map[string]bool)
+	}
+	if c.ran[check] == nil {
+		c.ran[check] = make(map[string]bool)
+	}
+}
+
+// present records that a completed check has the checker error key, whether it
+// was sent or held back. A check that did not complete records nothing.
+func (c *cycle) present(check, key string) {
+	if keys := c.ran[check]; keys != nil {
+		keys[key] = true
+	}
 }
 
 // fail raises a checker error labelled with the first segment of key.
 func (c *cycle) fail(key, text string) {
 	check, _, _ := strings.Cut(key, "/")
-	c.failCheck(check, key, text)
+	c.errs = append(c.errs, checkerErr{check: check, key: key, text: text})
 }
 
-// failCheck raises a checker error of check, labelled with its whole name.
+// failCheck raises a checker error of check, labelled with its whole name; it
+// is check-scoped and owned by check.
 func (c *cycle) failCheck(check, key, text string) {
-	c.errs = append(c.errs, checkerErr{check: check, key: key, text: text})
+	c.present(check, key)
+	c.errs = append(c.errs, checkerErr{check: check, key: key, text: text, scope: recovery.ScopeCheck, owner: check})
 }
 
 func messageKind(k health.AlertKind) notify.Kind {
