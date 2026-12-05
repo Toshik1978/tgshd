@@ -79,6 +79,7 @@ const (
 	KindRetired      AlertKind = "retired"
 	KindCleared      AlertKind = "cleared"
 	KindCheckerError AlertKind = "checker_error"
+	KindCheckerOK    AlertKind = "checker_ok"
 )
 
 // Alert is one append-only alert log record.
@@ -218,7 +219,7 @@ func KeepNewest[T any](s []T, limit int) (kept []T, dropped int) {
 func validate(st State, alerts []Alert) error {
 	for i := range alerts {
 		switch alerts[i].Kind {
-		case KindProblem, KindResolved, KindEvent, KindFix, KindRetired, KindCleared, KindCheckerError:
+		case KindProblem, KindResolved, KindEvent, KindFix, KindRetired, KindCleared, KindCheckerError, KindCheckerOK:
 		default:
 			return fmt.Errorf("invalid alert kind %q", alerts[i].Kind)
 		}
@@ -239,7 +240,7 @@ func validateQueued(m *notify.QueuedMessage) error {
 		return fmt.Errorf("invalid queue channel %q", m.Channel)
 	}
 	switch m.Kind {
-	case "problem", "resolved", "event":
+	case "problem", "resolved", "event", "checker_ok":
 	default:
 		return fmt.Errorf("invalid queue kind %q", m.Kind)
 	}

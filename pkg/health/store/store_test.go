@@ -7,9 +7,12 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/Toshik1978/tgshd/pkg/health/notify"
 	"github.com/Toshik1978/tgshd/pkg/telegram/route"
 )
 
@@ -97,8 +100,8 @@ func TestOpenCreatesSchema(t *testing.T) {
 			t.Errorf("index %s missing", n)
 		}
 	}
-	if v := pragma(t, s.db, "user_version"); v != "5" {
-		t.Errorf("user_version = %s, want 5", v)
+	if v := pragma(t, s.db, "user_version"); v != "6" {
+		t.Errorf("user_version = %s, want 6", v)
 	}
 	if v := pragma(t, s.db, "journal_mode"); v != "wal" {
 		t.Errorf("journal_mode = %s, want wal", v)
@@ -157,8 +160,8 @@ func TestOpenIsIdempotentAndKeepsData(t *testing.T) {
 	if got := kvValue(t, s.db, "a"); got != "b" {
 		t.Errorf("kv a = %q, want b", got)
 	}
-	if got := pragma(t, s.db, "user_version"); got != "5" {
-		t.Errorf("user_version = %s, want 5", got)
+	if got := pragma(t, s.db, "user_version"); got != "6" {
+		t.Errorf("user_version = %s, want 6", got)
 	}
 }
 
@@ -379,8 +382,8 @@ func TestMigrateV1ToCurrent(t *testing.T) {
 		t.Fatalf("Open: %v", err)
 	}
 	defer func() { _ = s.Close() }()
-	if v := pragma(t, s.db, "user_version"); v != "5" {
-		t.Errorf("user_version = %s, want 5", v)
+	if v := pragma(t, s.db, "user_version"); v != "6" {
+		t.Errorf("user_version = %s, want 6", v)
 	}
 	st, err := s.Load(ctx)
 	if err != nil {
@@ -483,8 +486,8 @@ func TestMigrateV2ToV3(t *testing.T) {
 		t.Fatalf("Open: %v", err)
 	}
 	defer func() { _ = s.Close() }()
-	if v := pragma(t, s.db, "user_version"); v != "5" {
-		t.Errorf("user_version = %s, want 5", v)
+	if v := pragma(t, s.db, "user_version"); v != "6" {
+		t.Errorf("user_version = %s, want 6", v)
 	}
 	st, err := s.Load(ctx)
 	if err != nil {
@@ -527,8 +530,8 @@ func TestMigrateV3ToV4(t *testing.T) {
 		t.Fatalf("Open: %v", err)
 	}
 	defer func() { _ = s.Close() }()
-	if v := pragma(t, s.db, "user_version"); v != "5" {
-		t.Errorf("user_version = %s, want 5", v)
+	if v := pragma(t, s.db, "user_version"); v != "6" {
+		t.Errorf("user_version = %s, want 6", v)
 	}
 	st, err := s.Load(ctx)
 	if err != nil {
@@ -567,8 +570,8 @@ func TestMigrateV4ToV5(t *testing.T) {
 		t.Fatalf("Open: %v", err)
 	}
 	defer func() { _ = s.Close() }()
-	if v := pragma(t, s.db, "user_version"); v != "5" {
-		t.Errorf("user_version = %s, want 5", v)
+	if v := pragma(t, s.db, "user_version"); v != "6" {
+		t.Errorf("user_version = %s, want 6", v)
 	}
 	st, err := s.Load(ctx)
 	if err != nil {
@@ -577,5 +580,112 @@ func TestMigrateV4ToV5(t *testing.T) {
 	if len(st.Conditions) != 1 || st.Conditions[0].Key != "k" || !st.Conditions[0].Open ||
 		!st.Conditions[0].OpenedAt.Equal(ts(500)) || !st.Conditions[0].GoodSince.IsZero() {
 		t.Errorf("conditions = %+v, want the v4 row with zero GoodSince", st.Conditions)
+	}
+}
+
+// seedV5 creates a version-5 database holding two alert-log rows with
+// non-contiguous ids.
+func seedV5(t *testing.T, dir string) {
+	t.Helper()
+	raw, err := sql.Open(driverName, "file:"+filepath.Join(dir, FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = raw.Close() }()
+	stmts := slices.Clone(migrations()[:5])
+	stmts = append(
+		stmts,
+		`INSERT INTO alerts (id, at, kind, check_name, key, text) VALUES (3, 100, 'problem', 'disks', 'disks/a', 'hot')`,
+		`INSERT INTO alerts (id, at, kind, check_name, key, text) VALUES (9, 200, 'checker_error', 'net', 'net/x', 'boom')`,
+		"PRAGMA user_version = 5",
+	)
+	for _, q := range stmts {
+		if _, err = raw.ExecContext(context.Background(), q); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// TestMigrateV5ToV6: migration 6 rebuilds alerts with checker_ok allowed,
+// keeping rows, ids and both indexes.
+func TestMigrateV5ToV6(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	seedV5(t, dir)
+
+	s, err := Open(ctx, dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	if v := pragma(t, s.db, "user_version"); v != "6" {
+		t.Errorf("user_version = %s, want 6", v)
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT id, at, kind, check_name, key, text FROM alerts ORDER BY id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rows.Close() }()
+	var got []string
+	for rows.Next() {
+		var id, at int
+		var kind, check, key, text string
+		if err = rows.Scan(&id, &at, &kind, &check, &key, &text); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, strings.Join([]string{strconv.Itoa(id), strconv.Itoa(at), kind, check, key, text}, "|"))
+	}
+	if err = rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"3|100|problem|disks|disks/a|hot", "9|200|checker_error|net|net/x|boom"}
+	if !slices.Equal(got, want) {
+		t.Errorf("alerts = %q, want %q", got, want)
+	}
+	idx := names(t, s.db, "index")
+	for _, n := range []string{"alerts_at", "alerts_check_at"} {
+		if !idx[n] {
+			t.Errorf("index %s missing after migration", n)
+		}
+	}
+	if tbl := names(t, s.db, "table"); tbl["alerts_v6"] {
+		t.Error("alerts_v6 left behind")
+	}
+}
+
+func TestCheckerOKAlertKind(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	ok := Alert{At: time.Unix(10, 0), Kind: KindCheckerOK, Check: "net", Key: "net/x", Text: "recovered"}
+	if err = s.Checkpoint(ctx, State{}, []Alert{ok}, nil); err != nil {
+		t.Fatalf("checker_ok refused: %v", err)
+	}
+	var n int
+	err = s.db.QueryRowContext(ctx, `SELECT count(*) FROM alerts WHERE kind = 'checker_ok'`).Scan(&n)
+	if err != nil || n != 1 {
+		t.Fatalf("checker_ok rows = %d, err %v, want 1", n, err)
+	}
+	bad := Alert{At: time.Unix(11, 0), Kind: "bogus", Check: "net", Key: "k", Text: "t"}
+	if err = s.Checkpoint(ctx, State{}, []Alert{bad}, nil); err == nil {
+		t.Error("unknown kind accepted")
+	}
+	// the schema itself still refuses an unknown kind
+	_, err = s.db.ExecContext(
+		ctx,
+		`INSERT INTO alerts (at, kind, check_name, key, text) VALUES (1,'bogus','a','b','c')`,
+	)
+	if err == nil {
+		t.Error("schema CHECK accepts an unknown kind")
+	}
+}
+
+func TestValidateQueuedCheckerOK(t *testing.T) {
+	m := notify.QueuedMessage{Channel: "tlg", Kind: "checker_ok"}
+	if err := validateQueued(&m); err != nil {
+		t.Errorf("queue kind checker_ok refused: %v", err)
 	}
 }

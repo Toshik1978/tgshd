@@ -163,8 +163,9 @@ func (c *CheckerErrors) ReportCheck(check, key, text string) Delivery {
 // was first reported. It goes silently to the Alerts topic when d.Telegram, and
 // by email when d.Email, the channels the error itself went out on. It gives
 // back the key's rate marks, so a new error is reported at once. It is always
-// logged, and not recorded for Drain.
-func (c *CheckerErrors) Recovered(key, check, text string, since time.Time, d Delivery) {
+// logged, and not recorded for Drain. It returns the rendered text, "<text>
+// (since <since>)", the part of the notice after its label, for the alert log.
+func (c *CheckerErrors) Recovered(key, check, text string, since time.Time, d Delivery) string {
 	now := c.opts.Now()
 	text += " (since " + formatSince(since.In(c.opts.Location), now) + ")"
 
@@ -195,6 +196,8 @@ func (c *CheckerErrors) Recovered(key, check, text string, since time.Time, d De
 			c.opts.Logger.Warn("checker ok email not sent", zap.String("key", key), zap.Error(err))
 		}
 	}
+
+	return text
 }
 
 // TelegramFailing sends the one notice that Telegram delivery keeps failing

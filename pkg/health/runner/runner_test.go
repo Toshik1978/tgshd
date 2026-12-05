@@ -184,6 +184,21 @@ func (f *fakeStore) alertKinds() []store.AlertKind {
 	return out
 }
 
+// alertsOfKind returns the stored alert-log records of kind.
+func (f *fakeStore) alertsOfKind(kind store.AlertKind) []store.Alert {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	var out []store.Alert
+	for _, a := range f.alerts {
+		if a.Kind == kind {
+			out = append(out, a)
+		}
+	}
+
+	return out
+}
+
 type orderLog struct {
 	mu    sync.Mutex
 	names []string
@@ -807,13 +822,13 @@ func TestFailedLoadKeepsStoredState(t *testing.T) {
 	f.next(t)
 
 	want := []string{
-		host + ": CHECKER OK: health: cannot load state: database locked (since 05:00)",
 		"stored message",
 		host + ": CHECKER ERROR: health: cannot load state: database locked",
 		host + ": PROBLEM: disk failing (since 05:00)",
+		host + ": CHECKER OK: health: cannot load state: database locked (since 05:00)",
 	}
 	if got := f.tlg.texts(); !slices.Equal(got, want) {
-		t.Fatalf("telegram = %q, want the load recovery, stored queue, no repeated ups PROBLEM: %q", got, want)
+		t.Fatalf("telegram = %q, want the ERROR before its load recovery: %q", got, want)
 	}
 	keys := make([]string, 0, len(st.state.Conditions))
 	for _, c := range st.state.Conditions {
@@ -825,7 +840,10 @@ func TestFailedLoadKeepsStoredState(t *testing.T) {
 	if len(st.state.Queue) != 0 {
 		t.Fatalf("queue = %+v, want all flushed", st.state.Queue)
 	}
-	if got := st.alertKinds(); !slices.Equal(got, []store.AlertKind{store.KindProblem, store.KindCheckerError}) {
+	if got := st.alertKinds(); !slices.Equal(
+		got,
+		[]store.AlertKind{store.KindProblem, store.KindCheckerError, store.KindCheckerOK},
+	) {
 		t.Fatalf("alert log = %v, want the records kept while unloaded", got)
 	}
 	marks := make([]string, 0, len(st.state.RateMarks))
@@ -2779,6 +2797,108 @@ func TestStateWriteFailureOpensAndRecovers(t *testing.T) {
 	f.next(t)
 	if f.r.open.Len() != 0 {
 		t.Fatalf("open = %d, want it recovered by the clean write", f.r.open.Len())
+	}
+}
+
+// A recovered check error is logged as a checker_ok record in the checkpoint
+// of the tick that delivered the CHECKER OK (T015).
+func TestCheckerRecoveryIsLogged(t *testing.T) {
+	c := newFakeCheck(nil, "kernel", failingRun())
+	st := &fakeStore{}
+	f := newFixture(t, st, checkOf(c))
+	f.tick(t)
+	c.set(cleanRun())
+	f.next(t)
+	if got := st.alertsOfKind(store.KindCheckerOK); len(got) != 0 {
+		t.Fatalf("checker_ok before the recovery: %+v", got)
+	}
+	f.next(t)
+	recoveredAt := f.now
+	f.next(t)
+
+	got := st.alertsOfKind(store.KindCheckerOK)
+	if len(got) != 1 {
+		t.Fatalf("checker_ok records = %+v, want 1", got)
+	}
+	a := got[0]
+	if a.Check != "kernel" || a.Key != "kernel/run/error" || !a.At.Equal(recoveredAt) {
+		t.Fatalf("record = %+v, want check kernel, key kernel/run/error, at %v", a, recoveredAt)
+	}
+	// The text is the one of the message after its host and label, with the since part.
+	if !strings.HasPrefix(a.Text, "boom (since ") {
+		t.Fatalf("record text = %q, want the message text with its since part", a.Text)
+	}
+	if want := host + ": CHECKER OK: kernel: " + a.Text; countContaining(f.tlg.texts(), want) != 1 {
+		t.Fatalf("telegram = %q, want the record text %q in the CHECKER OK", f.tlg.texts(), want)
+	}
+}
+
+// The state-write recovery happens inside the checkpoint, after the tick's
+// records were taken: its checker_ok row, with the text of the message, is
+// stored by the next checkpoint.
+func TestStateWriteRecoveryIsLogged(t *testing.T) {
+	st := &fakeStore{}
+	c := newFakeCheck(nil, "ups", reading("ups/main", health.Good, ""))
+	f := newFixture(t, st, checkOf(c))
+	setFail := func(fail bool) {
+		st.mu.Lock()
+		st.fail = fail
+		st.mu.Unlock()
+	}
+	f.tick(t)
+	setFail(true)
+	f.next(t)
+	setFail(false)
+	f.next(t) // Recovers inside this checkpoint.
+	if n := countContaining(f.tlg.texts(), "CHECKER OK: health: state can be saved again"); n != 1 {
+		t.Fatalf("telegram = %q, want the state-write recovery", f.tlg.texts())
+	}
+	f.next(t)
+
+	got := st.alertsOfKind(store.KindCheckerOK)
+	if len(got) != 1 {
+		t.Fatalf("checker_ok records = %+v, want 1", got)
+	}
+	a := got[0]
+	if a.Key != keySave || !strings.HasPrefix(a.Text, "state can be saved again (since ") {
+		t.Fatalf("record = %+v, want key %s with the recovery text and its since part", a, keySave)
+	}
+	if want := host + ": CHECKER OK: health: " + a.Text; countContaining(f.tlg.texts(), want) != 1 {
+		t.Fatalf("telegram = %q, want the record text %q in the CHECKER OK", f.tlg.texts(), want)
+	}
+}
+
+// A write that recovers inside the stop checkpoint stores the open set and the
+// checker_ok row in a second write, so a restart sends no duplicate OK.
+func TestStopCheckpointPersistsItsRecovery(t *testing.T) {
+	st := &fakeStore{}
+	c := newFakeCheck(nil, "ups", reading("ups/main", health.Good, ""))
+	f := newFixture(t, st, checkOf(c))
+	setFail := func(fail bool) {
+		st.mu.Lock()
+		st.fail = fail
+		st.mu.Unlock()
+	}
+	f.tick(t)
+	setFail(true)
+	f.next(t)
+	setFail(false)
+
+	if err := f.r.Checkpoint(context.Background()); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	if n := countContaining(f.tlg.texts(), "CHECKER OK: health: state can be saved again"); n != 1 {
+		t.Fatalf("telegram = %q, want one state-write recovery", f.tlg.texts())
+	}
+	open, err := recovery.Decode(st.state.KV[KVCheckerOpen])
+	if err != nil {
+		t.Fatalf("decode stored open set: %v", err)
+	}
+	if _, ok := open[keySave]; ok {
+		t.Fatalf("stored open set %v still holds %s after its recovery", open, keySave)
+	}
+	if got := st.alertsOfKind(store.KindCheckerOK); len(got) != 1 {
+		t.Fatalf("checker_ok records = %+v, want the stop-time recovery stored", got)
 	}
 }
 

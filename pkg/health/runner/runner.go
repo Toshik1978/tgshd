@@ -260,7 +260,7 @@ type cycle struct {
 	fixes   []Fix
 	errs    []checkerErr
 	// stepOK are the runner-step checker-error keys whose step succeeded this
-	// tick; recoverSteps recovers the open ones at once.
+	// tick; recoverSteps recovers the open ones after the flush.
 	stepOK []string
 	// ran maps each check that completed a run this tick (its run did not hit
 	// the tick deadline) to the checker-error keys it has, sent or held back.
@@ -400,7 +400,21 @@ func (r *Runner) Checkpoint(ctx context.Context) error {
 	loaded := r.loaded
 	r.loadMu.Unlock()
 
-	return r.checkpoint(ctx, &cycle{now: r.opts.Now()}, loaded)
+	c := &cycle{now: r.opts.Now()}
+	if err := r.checkpoint(ctx, c, loaded); err != nil {
+		return err
+	}
+	// A recovery inside that write (state can be saved again) is logged only
+	// now and its open entry went out with the write: no later checkpoint
+	// follows a stop, so a second write stores both.
+	r.mu.Lock()
+	again := loaded && len(r.logged) > 0
+	r.mu.Unlock()
+	if again {
+		return r.checkpoint(ctx, c, loaded)
+	}
+
+	return nil
 }
 
 // Load restores the engine, rate marks and retry queue from the store. Once it
@@ -602,8 +616,9 @@ func (r *Runner) tick(ctx context.Context) error {
 		c.before = r.engine.Conditions()
 	}
 	if !r.runChecks(ctx, c, quiet) {
-		_, endSends := r.beginSends(ctx)
+		_, endSends := r.beginSends(ctx, c)
 		defer endSends()
+		r.recoverSteps(c)
 		r.saveInterruptedFixes(ctx, c, loaded)
 
 		return fmt.Errorf("health tick interrupted: %w", ctx.Err())
@@ -617,7 +632,7 @@ func (r *Runner) tick(ctx context.Context) error {
 		r.runDaily(ctx, c)
 	}
 	// The delivery budget starts only now, when the runs have ended.
-	sendCtx, endSends := r.beginSends(ctx)
+	sendCtx, endSends := r.beginSends(ctx, c)
 	defer endSends()
 	// Queued messages (e.g. an outage's PROBLEMs) go before this tick's news.
 	r.notifier.Flush(sendCtx)
@@ -650,10 +665,11 @@ func (r *Runner) setLastCycle(now time.Time) {
 }
 
 // beginSends starts the tick's delivery budget (boundSends), then raises the
-// load failures within it.
-func (r *Runner) beginSends(ctx context.Context) (context.Context, func()) {
+// load failures within it. The load recoveries join c.stepOK, so they go out
+// after the queue flush, behind the errors they recover.
+func (r *Runner) beginSends(ctx context.Context, c *cycle) (context.Context, func()) {
 	sendCtx, endSends := r.boundSends(ctx)
-	r.raiseLoadFailure()
+	r.raiseLoadFailure(c)
 
 	return sendCtx, endSends
 }
@@ -661,9 +677,10 @@ func (r *Runner) beginSends(ctx context.Context) (context.Context, func()) {
 // raiseLoadFailure reports the last failed Load and the persister restore
 // failures, if any, as checker errors, once the load lock is released. A Load
 // that finished this tick recovers the open load error, and the restore error
-// when no persister failed to restore. A store of a newer schema is never
-// loaded, so its error stays open.
-func (r *Runner) raiseLoadFailure() {
+// when no persister failed to restore; both are left to c.stepOK for the
+// tick's recoverSteps. A store of a newer schema is never loaded, so its error
+// stays open.
+func (r *Runner) raiseLoadFailure(c *cycle) {
 	r.loadMu.Lock()
 	err, restoreErrs := r.loadErr, r.restoreErrs
 	fresh, memoryOnly := r.loadFresh, r.memoryOnly
@@ -674,7 +691,7 @@ func (r *Runner) raiseLoadFailure() {
 	case err != nil:
 		r.reportStep(keyLoad, "cannot load state: "+err.Error())
 	case fresh && !memoryOnly:
-		r.recoverStep(keyLoad)
+		c.ok(keyLoad)
 	}
 	switch {
 	case len(restoreErrs) > 0:
@@ -685,7 +702,7 @@ func (r *Runner) raiseLoadFailure() {
 		}
 		r.reportStep(KeyRestore, "cannot restore state: "+strings.Join(texts, "; "))
 	case fresh:
-		r.recoverStep(KeyRestore)
+		c.ok(KeyRestore)
 	}
 }
 
@@ -1138,7 +1155,16 @@ func (r *Runner) deliverRecovery(rec *recovery.Recovery) {
 		// The state-write recovery keeps its own text, not the first error's.
 		text = "state can be saved again"
 	}
-	r.checker.Recovered(rec.Key, e.Check, text, e.Since, notify.Delivery{Telegram: e.Telegram, Email: e.Emailed})
+	text = r.checker.Recovered(rec.Key, e.Check, text, e.Since, notify.Delivery{Telegram: e.Telegram, Email: e.Emailed})
+
+	// The record joins the logged ones: a tick-time recovery is stored by this
+	// tick's checkpoint, one raised inside a checkpoint or during Load by the
+	// next. r.mu is not held across the send above.
+	r.mu.Lock()
+	r.logged = append(r.logged, store.Alert{
+		At: r.opts.Now(), Kind: store.KindCheckerOK, Check: e.Check, Key: rec.Key, Text: text,
+	})
+	r.mu.Unlock()
 }
 
 // checkpoint hands the full snapshots and the pending records to the store.

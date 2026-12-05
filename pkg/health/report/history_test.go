@@ -42,6 +42,17 @@ func TestHistory(t *testing.T) {
 	}
 }
 
+func TestHistoryCheckerOK(t *testing.T) {
+	at := time.Date(2026, 1, 2, 3, 4, 0, 0, time.UTC)
+	got := History([]store.Alert{
+		{At: at, Kind: store.KindCheckerOK, Check: "temps", Key: "temps/gpu/driver", Text: "back"},
+	}, "7d", time.UTC)
+	want := "2026-01-02 03:04 CHECKER OK temps/gpu/driver: back"
+	if got != want {
+		t.Errorf("got %q want %q", got, want)
+	}
+}
+
 func TestHistoryEmpty(t *testing.T) {
 	if got := History(nil, "24h", time.UTC); got != "No alerts in 24h" {
 		t.Errorf("got %q", got)

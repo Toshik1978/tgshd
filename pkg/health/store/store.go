@@ -190,7 +190,7 @@ func applyStep(ctx context.Context, db *sql.DB, version int, ddl string) error {
 
 // migrations returns the ordered schema steps; step N brings user_version to N.
 func migrations() []string {
-	return []string{schemaV1, schemaV2, schemaV3, schemaV4, schemaV5}
+	return []string{schemaV1, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6}
 }
 
 const schemaV1 = `
@@ -264,4 +264,21 @@ ALTER TABLE queue ADD COLUMN route TEXT NOT NULL DEFAULT '';
 // row written before it holds, means not waiting.
 const schemaV5 = `
 ALTER TABLE conditions ADD COLUMN good_since INTEGER;
+`
+
+// schemaV6 lets the alert log hold checker_ok. SQLite cannot alter a CHECK in
+// place, so alerts is rebuilt: new table, rows copied with their ids, old
+// table dropped, new one renamed, indexes recreated.
+const schemaV6 = `
+CREATE TABLE alerts_v6 (
+  id INTEGER PRIMARY KEY, at INTEGER NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN (
+    'problem','resolved','event','fix','retired','cleared','checker_error','checker_ok')),
+  check_name TEXT NOT NULL, key TEXT NOT NULL, text TEXT NOT NULL
+);
+INSERT INTO alerts_v6 (id, at, kind, check_name, key, text) SELECT id, at, kind, check_name, key, text FROM alerts;
+DROP TABLE alerts;
+ALTER TABLE alerts_v6 RENAME TO alerts;
+CREATE INDEX alerts_at ON alerts(at);
+CREATE INDEX alerts_check_at ON alerts(check_name, at);
 `

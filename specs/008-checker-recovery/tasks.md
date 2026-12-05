@@ -86,8 +86,8 @@ the channels they went on.
 
 **Independent test**: quickstart scenario 8 and US4 acceptance scenarios.
 
-- [ ] T014 [P] [US4] In pkg/health/store add `KindCheckerOK = "checker_ok"` (pkg/health/store/state.go), accept it in `validate`, accept queue kind `checker_ok` in `validateQueued` (data-model.md `Queued message` field `QueuedMessage.Kind`), and add migration 6 in pkg/health/store/store.go rebuilding `alerts` with the extended CHECK, ids kept, indexes recreated (research R6); tests in pkg/health/store/store_test.go: a v5 database with rows migrates with rows and ids intact, `checker_ok` insert accepted, unknown kind still refused
-- [ ] T015 [US4] Record each recovery (check and step, including Telegram from US5) as a data-model.md `Alert-log record` (field `Alert.Kind` = checker_ok) in the tick's records in pkg/health/runner/runner.go; test in pkg/health/runner/runner_test.go; test in pkg/health/report/history_test.go that a `checker_ok` row renders as "CHECKER OK"
+- [x] T014 [P] [US4] In pkg/health/store add `KindCheckerOK = "checker_ok"` (pkg/health/store/state.go), accept it in `validate`, accept queue kind `checker_ok` in `validateQueued` (data-model.md `Queued message` field `QueuedMessage.Kind`), and add migration 6 in pkg/health/store/store.go rebuilding `alerts` with the extended CHECK, ids kept, indexes recreated (research R6); tests in pkg/health/store/store_test.go: a v5 database with rows migrates with rows and ids intact, `checker_ok` insert accepted, unknown kind still refused
+- [x] T015 [US4] Record each recovery (check and step, including Telegram from US5) as a data-model.md `Alert-log record` (field `Alert.Kind` = checker_ok) in the tick's records in pkg/health/runner/runner.go; test in pkg/health/runner/runner_test.go; test in pkg/health/report/history_test.go that a `checker_ok` row renders as "CHECKER OK"
 
 **Checkpoint**: `/history` shows CHECKER ERROR and CHECKER OK pairs.
 
