@@ -2477,7 +2477,8 @@ type blockingRunner struct {
 	raised  []string
 }
 
-func (b *blockingRunner) PushMode(context.Context, string, string, string, string, health.Mode) {}
+func (b *blockingRunner) PushMode(context.Context, string, string, string, string, health.Mode)  {}
+func (b *blockingRunner) PushRoute(context.Context, string, string, string, string, route.Route) {}
 
 func (b *blockingRunner) CheckerError(key, _ string) {
 	<-b.release
@@ -2525,6 +2526,8 @@ type cancellingRunner struct {
 }
 
 func (c *cancellingRunner) PushMode(context.Context, string, string, string, string, health.Mode) {}
+
+func (c *cancellingRunner) PushRoute(context.Context, string, string, string, string, route.Route) {}
 
 func (c *cancellingRunner) CheckerError(key, _ string) {
 	c.mu.Lock()

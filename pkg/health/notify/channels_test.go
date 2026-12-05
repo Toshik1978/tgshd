@@ -259,7 +259,7 @@ func TestUndeliveredOverflowCounted(t *testing.T) {
 	}
 
 	header := "Undelivered earlier:\n"
-	counted := "… and 3 more undelivered PROBLEMs\n"
+	counted := "… and 3 more undelivered messages\n"
 	line1 := "PROBLEM: job01 failed (since 10:01), no longer open\n"
 
 	// The counted line's space is reserved before the item lines: with room
@@ -621,5 +621,80 @@ func TestUndeliveredFromRestoredSinceInHostZone(t *testing.T) {
 	line := undeliveredLine(got, time.Date(2026, 1, 2, 9, 0, 0, 0, time.UTC))
 	if line != "PROBLEM: hot (since 10:00), no longer open\n" {
 		t.Fatalf("line = %q", line)
+	}
+}
+
+func TestUndeliveredLinesPerKind(t *testing.T) {
+	now := chanT0().Add(24 * time.Hour)
+	var u Undelivered
+	u.Add(UndeliveredProblem{Key: "a", Text: "a<b", Since: chanT0()})
+	u.Add(UndeliveredProblem{Key: "b", Kind: KindResolved, Text: "up", Since: chanT0().Add(time.Hour)})
+	u.Add(UndeliveredProblem{Key: "c", Kind: KindCheckerOK, Text: "health: fine (since 09:00)"})
+	u.Add(UndeliveredProblem{Key: "d", Kind: KindProblem, Text: "x"})
+
+	text, shown := u.Prefix(MaxMessageUnits, now)
+	want := "Undelivered earlier:\n" +
+		"PROBLEM: a&lt;b (since " + formatSince(chanT0(), now) + "), no longer open\n" +
+		"RESOLVED: up (at " + formatSince(chanT0().Add(time.Hour), now) + ")\n" +
+		"CHECKER OK: health: fine (since 09:00)\n" +
+		"PROBLEM: x, no longer open\n\n"
+	if text != want || shown.Items != 4 {
+		t.Fatalf("Prefix = %q (%+v), want %q", text, shown, want)
+	}
+
+	u2 := Undelivered{Items: []UndeliveredProblem{{Key: "r", Kind: KindResolved, Text: "up"}}}
+	if text, _ := u2.Prefix(MaxMessageUnits, now); text != "Undelivered earlier:\nRESOLVED: up\n\n" {
+		t.Fatalf("RESOLVED without a time = %q", text)
+	}
+}
+
+func TestUndeliveredKindCodec(t *testing.T) {
+	var u Undelivered
+	u.Add(UndeliveredProblem{Key: "p", Text: "x"})
+	u.Add(UndeliveredProblem{Key: "r", Kind: KindResolved, Text: "y"})
+
+	s, err := u.Encode()
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	if strings.Count(s, `"kind"`) != 1 {
+		t.Fatalf("kv = %s, want kind only on the non-problem item", s)
+	}
+	back, err := DecodeUndelivered(s)
+	if err != nil || back.Items[1].Kind != KindResolved || back.Items[0].Kind != "" {
+		t.Fatalf("round trip = %+v, %v", back, err)
+	}
+
+	// A list stored before the kind existed decodes as PROBLEMs.
+	old, err := DecodeUndelivered(`{"items":[{"key":"k","text":"t","dropped_at":"2026-01-02T03:04:05Z"}],"folded":2}`)
+	if err != nil || len(old.Items) != 1 || old.Items[0].Kind != "" {
+		t.Fatalf("old kv = %+v, %v", old, err)
+	}
+	if text, _ := old.Prefix(MaxMessageUnits, chanT0()); !strings.Contains(text, "PROBLEM: t, no longer open\n") ||
+		!strings.Contains(text, "… and 2 more undelivered messages\n") {
+		t.Fatalf("old kv prefix = %q", text)
+	}
+}
+
+// TestUndeliveredPrefixWithinMessageLimit: a full list of long mixed items
+// stays within the Telegram limit, with the counted line (FR-019).
+func TestUndeliveredPrefixWithinMessageLimit(t *testing.T) {
+	var u Undelivered
+	kinds := []Kind{KindProblem, KindResolved, KindCheckerOK}
+	for i := range MaxUndelivered + 5 {
+		u.Add(UndeliveredProblem{
+			Key: fmt.Sprintf("k%d", i), Kind: kinds[i%3], Since: chanT0(),
+			Text: strings.Repeat("é<", maxUndeliveredText/2),
+		})
+	}
+
+	for _, limit := range []int{MaxMessageUnits, 2000, 1000} {
+		text, shown := u.Prefix(limit, chanT0())
+		if got := utf16Len(text); got > limit || shown.Items == 0 {
+			t.Fatalf("limit %d: prefix %d units with %d items", limit, got, shown.Items)
+		}
+		if !strings.HasSuffix(text, "more undelivered messages\n\n") {
+			t.Fatalf("limit %d: no counted line in %q", limit, text[len(text)-60:])
+		}
 	}
 }

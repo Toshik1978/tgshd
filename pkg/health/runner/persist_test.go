@@ -501,7 +501,7 @@ func TestRestartKeepsTheUndeliveredList(t *testing.T) {
 	texts := f2.tlg.texts()
 	if len(texts) != 1 || strings.Count(texts[0], ", no longer open\n") != notify.MaxUndelivered ||
 		!strings.Contains(texts[0], "PROBLEM: job00 failed, no longer open\n") ||
-		!strings.Contains(texts[0], "… and 2 more undelivered PROBLEMs\n") {
+		!strings.Contains(texts[0], "… and 2 more undelivered messages\n") {
 		t.Fatalf("telegram after the restart = %q, want the listed PROBLEMs and the counted line", texts)
 	}
 

@@ -51,6 +51,9 @@ const (
 	OutcomeNoCulprit OutcomeKind = "no_culprit"
 	// OutcomeActionFailed: the action could not be run.
 	OutcomeActionFailed OutcomeKind = "action_failed"
+	// OutcomeDangerOver: an episode that paged the operator ended; the host
+	// is clear again. Since is when the episode began.
+	OutcomeDangerOver OutcomeKind = "danger_over"
 )
 
 // State is the state of the danger episode.
@@ -93,6 +96,8 @@ type Outcome struct {
 	// Top is the largest service, or the largest process when no service holds
 	// most of the memory, for not_recovered and no_culprit. The loop fills it.
 	Top Top
+	// Since is when the episode began, for danger_over.
+	Since time.Time
 	// Err is why the action failed, for action_failed.
 	Err error
 	// Timeout is how long the runtime was given to answer, for killed.
@@ -122,6 +127,10 @@ type Episode struct {
 	// zero while it still runs. The recovery window starts at DoneAt.
 	ActedAt time.Time
 	DoneAt  time.Time
+	// Paged is true once the episode produced an outcome that pages the
+	// operator (not_recovered, no_culprit, action_failed, protected); only
+	// such an episode ends with danger_over. It is not persisted (R11).
+	Paged bool
 }
 
 // Record is one intervention.
@@ -184,7 +193,7 @@ func (g *Guard) ObserveHost(h Host) (Decision, bool) {
 		return g.recovered(h, danger)
 	case StateReported, StateNotRecovered:
 		if !danger && h.At.Sub(g.clearSince) >= g.cfg.RecoveryWindow {
-			g.ep = Episode{State: StateIdle}
+			return g.end(h)
 		}
 
 		return Decision{}, false
@@ -235,14 +244,28 @@ func (g *Guard) recovered(h Host, danger bool) (Decision, bool) {
 	}
 	if !danger {
 		if h.At.Sub(g.clearSince) >= g.cfg.DangerFor {
-			g.ep = Episode{State: StateIdle}
+			return g.end(h)
 		}
 
 		return Decision{}, false
 	}
-	g.ep.State = StateNotRecovered
+	g.ep.State, g.ep.Paged = StateNotRecovered, true
 	out := g.outcome(h, OutcomeNotRecovered)
 	out.Culprit, out.Action = g.ep.Culprit, g.ep.Action
+
+	return Decision{Outcome: out}, true
+}
+
+// end returns the episode to idle. An episode that paged the operator yields
+// one danger_over outcome naming when it began; any other ends silently (R11).
+func (g *Guard) end(h Host) (Decision, bool) {
+	ep := g.ep
+	g.ep = Episode{State: StateIdle}
+	if !ep.Paged {
+		return Decision{}, false
+	}
+	out := g.outcome(h, OutcomeDangerOver)
+	out.Since = ep.Since
 
 	return Decision{Outcome: out}, true
 }
@@ -251,7 +274,7 @@ func (g *Guard) recovered(h Host, danger bool) (Decision, bool) {
 func (g *Guard) decide(h Host) Decision {
 	c, ok := g.Culprit(h.At)
 	if !ok {
-		g.ep.State = StateReported
+		g.ep.State, g.ep.Paged = StateReported, true
 
 		return Decision{Outcome: g.outcome(h, OutcomeNoCulprit)}
 	}
@@ -259,7 +282,7 @@ func (g *Guard) decide(h Host) Decision {
 	out := g.outcome(h, OutcomeProtected)
 	out.Culprit = c
 	if c.Service.Protected {
-		g.ep.State = StateReported
+		g.ep.State, g.ep.Paged = StateReported, true
 
 		return Decision{Outcome: out}
 	}
@@ -289,12 +312,13 @@ func (g *Guard) decide(h Host) Decision {
 // action that succeeded is kept as an intervention and counts toward the
 // repeat window (FR-005: restarted by tgshd). A failed one turns its episode,
 // if still in progress, into a reported one, so no not_recovered outcome
-// follows an action that never ran.
+// follows an action that never ran. That episode paged the operator
+// (action_failed), so it ends with danger_over.
 func (g *Guard) ActionDone(at time.Time, r Record, ok bool) {
 	current := g.ep.State == StateActed && g.ep.ActedAt.Equal(r.At)
 	if !ok {
 		if current {
-			g.ep.State = StateReported
+			g.ep.State, g.ep.Paged = StateReported, true
 		}
 
 		return

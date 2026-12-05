@@ -33,15 +33,17 @@ type Message struct {
 const hostKey = "memory/guard/host"
 
 // Message renders o as an event message (contracts/messages.md, "Guard
-// outcomes"). Restarted and the would_* previews go through Channel, so a
-// report-mode preview never wakes the operator; every outcome where tgshd did
-// not fix the problem goes through FailedChannel.
+// outcomes"). Restarted, the would_* previews and danger_over go through
+// Channel, so a report-mode preview never wakes the operator; every outcome
+// where tgshd did not fix the problem goes through FailedChannel. Where
+// danger_over is delivered (silently, to the Alerts topic) is the reporter's call.
 func (c Config) Message(o Outcome) Message {
 	m := Message{Key: hostKey, Mode: c.FailedChannel, Text: text(o)}
 	if name := o.Service.Name; name != "" {
 		m.Key = "memory/guard/" + name
 	}
-	if o.Kind == OutcomeRestarted || o.Kind == OutcomeWouldRestart || o.Kind == OutcomeWouldStop {
+	if o.Kind == OutcomeRestarted || o.Kind == OutcomeWouldRestart || o.Kind == OutcomeWouldStop ||
+		o.Kind == OutcomeDangerOver {
 		m.Mode = c.Channel
 	}
 
@@ -51,10 +53,8 @@ func (c Config) Message(o Outcome) Message {
 // text renders the message of o.
 func text(o Outcome) string {
 	switch o.Kind {
-	case OutcomeRestarted:
-		return "memory: restarted " + subject(o) + " (" + growth(o) + "); " + host(o, false)
-	case OutcomeWouldRestart:
-		return "memory: would restart " + subject(o) + " (" + growth(o) + "); " + host(o, false) + preview
+	case OutcomeRestarted, OutcomeWouldRestart:
+		return restarted(o)
 	case OutcomeStopped:
 		return "memory: stopped " + subject(o) + ": " + repeat(o) + " (" + growth(o) + "); " + available(o)
 	case OutcomeWouldStop:
@@ -66,15 +66,48 @@ func text(o Outcome) string {
 	case OutcomeNotRecovered:
 		return notRecovered(o)
 	case OutcomeProtected:
-		return "memory: " + host(o, false) + "; " + o.Service.Name + " is growing (" + growthOf(o) +
-			") but is never-touch, tgshd did not act"
+		return protected(o)
 	case OutcomeNoCulprit:
 		return noCulprit(o)
 	case OutcomeActionFailed:
 		return actionFailed(o)
+	case OutcomeDangerOver:
+		return "memory guard: danger over (since " + formatSince(o.Since, o.At) + ")"
 	}
 
 	return "memory: unknown guard outcome " + string(o.Kind)
+}
+
+// formatSince renders the start of an episode as HH:MM, or "02 Jan 15:04" when
+// it began on an earlier day than now; days are taken in since's own zone. It
+// mirrors notify's checker-error formatSince (memguard stays free of notify).
+func formatSince(since, now time.Time) string {
+	sy, sm, sd := since.Date()
+	ny, nm, nd := now.In(since.Location()).Date()
+	if sy == ny && sm == nm && sd == nd {
+		return since.Format("15:04")
+	}
+
+	return since.Format("02 Jan 15:04")
+}
+
+// restarted renders restarted and its would_restart preview.
+func restarted(o Outcome) string {
+	verb := "restarted "
+	if o.Kind == OutcomeWouldRestart {
+		verb = "would restart "
+	}
+	s := "memory: " + verb + subject(o) + " (" + growth(o) + "); " + host(o, false)
+	if o.Kind == OutcomeWouldRestart {
+		s += preview
+	}
+
+	return s
+}
+
+func protected(o Outcome) string {
+	return "memory: " + host(o, false) + "; " + o.Service.Name + " is growing (" + growthOf(o) +
+		") but is never-touch, tgshd did not act"
 }
 
 func actionFailed(o Outcome) string {

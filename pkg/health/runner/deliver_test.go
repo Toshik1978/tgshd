@@ -635,8 +635,10 @@ func TestTelegramFailingEmailAfterTheTicksDeliveries(t *testing.T) {
 	f.maint.held = true
 	f.now = f.now.Add(2 * time.Minute)
 	f.tick(t)
-	if got := mailer.count(); got != 2 {
-		t.Fatalf("emails = %d, want the new failure noticed in a quiet tick", got)
+	// The first notice, the OK of its recovery, then the new failure's notice.
+	if got := mailer.count(); got != 3 ||
+		!strings.HasSuffix(mailer.bodies[1], "Telegram delivery OK (failed since 05:00)") {
+		t.Fatalf("emails = %q, want the new failure noticed in a quiet tick", mailer.bodies)
 	}
 }
 

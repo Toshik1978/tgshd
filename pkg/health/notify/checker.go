@@ -167,7 +167,11 @@ func (c *CheckerErrors) ReportCheck(check, key, text string) Delivery {
 // (since <since>)", the part of the notice after its label, for the alert log.
 func (c *CheckerErrors) Recovered(key, check, text string, since time.Time, d Delivery) string {
 	now := c.opts.Now()
-	text += " (since " + formatSince(since.In(c.opts.Location), now) + ")"
+	sinceWord := "since "
+	if key == TelegramFailingKey {
+		sinceWord = "failed since "
+	}
+	text += " (" + sinceWord + formatSince(since.In(c.opts.Location), now) + ")"
 
 	c.opts.Logger.Info("checker ok", zap.String("check", check), zap.String("key", key), zap.String("text", text))
 
@@ -182,7 +186,7 @@ func (c *CheckerErrors) Recovered(key, check, text string, since time.Time, d De
 
 	if d.Telegram && c.opts.Notifier != nil {
 		_ = c.opts.Notifier.Notify(ctx, Message{
-			Kind:  KindEvent,
+			Kind:  KindCheckerOK,
 			Check: check,
 			Key:   key,
 			Text:  recoveredLabel + check + ": " + text,

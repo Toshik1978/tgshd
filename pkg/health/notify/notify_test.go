@@ -1449,7 +1449,7 @@ func testUndeliveredSpread(t *testing.T) {
 			t.Fatalf("message is %d units", n)
 		}
 		lines += strings.Count(s, "no longer open")
-		if strings.Contains(s, "… and 2 more undelivered PROBLEMs") {
+		if strings.Contains(s, "… and 2 more undelivered messages") {
 			counted++
 		}
 		if strings.HasPrefix(s, "Undelivered earlier:") {
@@ -1704,4 +1704,77 @@ func TestUndeliveredPrefixByRoute(t *testing.T) {
 			t.Fatalf("sent = %q, want the prefix on the next alerts message", tlg.sent)
 		}
 	})
+}
+
+func TestUndeliveredFromKinds(t *testing.T) {
+	loc := time.UTC
+	created := time.Date(2026, 1, 2, 11, 0, 0, 0, loc)
+	tests := []struct {
+		name string
+		item QueuedMessage
+		want UndeliveredProblem
+	}{
+		{
+			name: "resolved with plain text",
+			item: QueuedMessage{Kind: "resolved", Key: "k", Plain: "up", Text: "h: RESOLVED: up", CreatedAt: created},
+			want: UndeliveredProblem{Key: "k", Kind: KindResolved, Text: "up", Since: created},
+		},
+		{
+			name: "resolved read back from the rendered text",
+			item: QueuedMessage{Kind: "resolved", Key: "k", Text: "h: RESOLVED: a&lt;b", CreatedAt: created},
+			want: UndeliveredProblem{Key: "k", Kind: KindResolved, Text: "a<b", Since: created},
+		},
+		{
+			name: "checker ok drops its label",
+			item: QueuedMessage{
+				Kind: "checker_ok", Key: "k", Plain: "CHECKER OK: c: fine (since 09:00)",
+				Text: "h: CHECKER OK: c: fine (since 09:00)", CreatedAt: created,
+			},
+			want: UndeliveredProblem{Key: "k", Kind: KindCheckerOK, Text: "c: fine (since 09:00)"},
+		},
+		{
+			name: "checker ok read back from the rendered text",
+			item: QueuedMessage{Kind: "checker_ok", Key: "k", Text: "h: CHECKER OK: c: a&amp;b", CreatedAt: created},
+			want: UndeliveredProblem{Key: "k", Kind: KindCheckerOK, Text: "c: a&b"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			now := created.Add(time.Hour)
+			tt.want.DroppedAt = now
+			got := undeliveredFrom(tt.item, "h", loc, now)
+			if got.Key != tt.want.Key || got.Kind != tt.want.Kind || got.Text != tt.want.Text ||
+				!got.Since.Equal(tt.want.Since) || !got.DroppedAt.Equal(now) {
+				t.Fatalf("got %+v, want %+v", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestRecoveredQueuesAsCheckerOK: a CHECKER OK that cannot be sent is queued
+// under its own kind, and listing it when dropped shows the notice once.
+func TestRecoveredQueuesAsCheckerOK(t *testing.T) {
+	ctx := context.Background()
+	fx := newFixture(t, ModeTelegram, false)
+	fx.tlg.fail = true
+	_ = fx.n.Notify(ctx, Message{
+		Kind: KindCheckerOK, Check: "health", Key: "k", Text: "CHECKER OK: health: fine (since 09:05)",
+	})
+
+	q := fx.n.Export()
+	if len(q) != 1 || q[0].Kind != "checker_ok" {
+		t.Fatalf("queue = %+v, want one checker_ok", q)
+	}
+	if q[0].Text != "host1.example.org: CHECKER OK: health: fine (since 09:05)" {
+		t.Fatalf("queued text = %q, want no extra label", q[0].Text)
+	}
+
+	dropAll(t, fx.n)
+	fx.tlg.fail = false
+	_ = fx.n.Notify(ctx, Message{Kind: KindEvent, Text: "next"})
+	want := "Undelivered earlier:\nCHECKER OK: health: fine (since 09:05)\n\nhost1.example.org: next"
+	if len(fx.tlg.sent) != 1 || fx.tlg.sent[0] != want {
+		t.Fatalf("sent = %q, want %q", fx.tlg.sent, want)
+	}
 }

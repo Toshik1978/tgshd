@@ -27,6 +27,7 @@ import (
 	"github.com/Toshik1978/tgshd/pkg/host/cgroupmem"
 	"github.com/Toshik1978/tgshd/pkg/host/procmem"
 	"github.com/Toshik1978/tgshd/pkg/host/systemctl"
+	"github.com/Toshik1978/tgshd/pkg/telegram/route"
 )
 
 const (
@@ -108,6 +109,8 @@ type guardHost struct {
 	units      guardUnits
 	shield     guardShield
 	clock      memguard.Clock
+	// loc is the operator's zone for the guard's times; nil is time.Local.
+	loc *time.Location
 	// names is the container id→name map the memory check refreshes.
 	names *containerNames
 }
@@ -144,6 +147,7 @@ type guardKV interface {
 // guardRunner is what the guard uses of the health runner.
 type guardRunner interface {
 	PushMode(ctx context.Context, check, key, text, record string, mode health.Mode)
+	PushRoute(ctx context.Context, check, key, text, record string, r route.Route)
 	CheckerError(key, text string)
 }
 
@@ -196,6 +200,28 @@ func newMemoryGuard(m *hcfg.Memory, host *guardHost, logger *zap.Logger) *memory
 
 	return guard
 }
+
+// loopClock is the guard loop's clock, reading in the operator's zone, so the
+// episode times the loop reports (danger over's "since") are wall-clock times
+// there.
+func (g *memoryGuard) loopClock() zonedClock {
+	loc := g.host.loc
+	if loc == nil {
+		loc = time.Local //nolint:gosmopolitan // "since" times are shown in the host's wall-clock time
+	}
+
+	return zonedClock{Clock: g.host.clock, loc: loc}
+}
+
+// zonedClock is a clock whose Now is in loc.
+type zonedClock struct {
+	memguard.Clock
+
+	loc *time.Location
+}
+
+// Now implements memguard.Clock.
+func (c zonedClock) Now() time.Time { return c.Clock.Now().In(c.loc) }
 
 func (g *memoryGuard) setMode(mode string) { g.mode.Store(&mode) }
 
@@ -301,7 +327,7 @@ func (g *memoryGuard) run(ctx context.Context, r guardRunner) {
 	wg.Go(func() { raiseAll(ctx, r, errs) })
 	wg.Go(func() { g.refreshNames(ctx) })
 
-	loop := memguard.NewLoop(cfg, g.host.clock, sampler,
+	loop := memguard.NewLoop(cfg, g.loopClock(), sampler,
 		guardActuator{
 			containers: g.host.containers, units: g.host.units, cgroups: g.host.cgroups, timeout: cfg.ActionTimeout,
 		},
@@ -680,15 +706,22 @@ func unitError(err error) error {
 	return err
 }
 
-// guardReporter pushes the guard's outcomes as events of the memory check,
-// logged in the alert log, and keeps its records for the checkpoint.
+// guardReporter pushes the guard's outcomes as events of the memory check
+// (danger over silently on the Alerts topic), logged in the alert log, and keeps its records for the checkpoint.
 type guardReporter struct {
 	runner guardRunner
 	state  *guardState
 }
 
 // Report implements memguard.Reporter.
-func (r guardReporter) Report(ctx context.Context, _ memguard.Outcome, m memguard.Message) {
+func (r guardReporter) Report(ctx context.Context, o memguard.Outcome, m memguard.Message) {
+	if o.Kind == memguard.OutcomeDangerOver {
+		// Danger over closes a page: a silent notice on the Alerts topic.
+		r.runner.PushRoute(ctx, memoryCheckName, m.Key, m.Text, m.Text,
+			route.Route{Topic: route.TopicAlerts, Silent: true})
+
+		return
+	}
 	r.runner.PushMode(ctx, memoryCheckName, m.Key, m.Text, m.Text, m.Mode)
 }
 

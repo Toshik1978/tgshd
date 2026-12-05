@@ -577,3 +577,120 @@ func TestDangerStateWhileBuilding(t *testing.T) {
 		t.Fatalf("episode %+v, want idle after a clear reading", ep)
 	}
 }
+
+// TestDangerOverAfterAPagedEpisode covers research R11: an episode that paged
+// the operator (not_recovered, no_culprit, protected) ends with exactly one
+// danger_over outcome, naming when the episode began.
+func TestDangerOverAfterAPagedEpisode(t *testing.T) {
+	workerLeak := map[string]uint64{"worker.service": leak}
+	tests := []struct {
+		name string
+		mode Mode
+		warm map[string]uint64
+		svcs []Sample
+		page func(t *testing.T, s *sim) Decision
+	}{
+		{"not recovered", ModeAct, webLeak(), standardServices(), func(t *testing.T, s *sim) Decision {
+			t.Helper()
+			one(t, s.run(31*time.Second, 3, 35, webLeak()))
+
+			return one(t, s.run(2*time.Minute, 3, 35, workerLeak))
+		}},
+		{"no culprit", ModeAct, nil, standardServices(), func(t *testing.T, s *sim) Decision {
+			t.Helper()
+
+			return one(t, s.run(time.Minute, 2, 50, nil))
+		}},
+		{
+			"protected", ModeReport,
+			map[string]uint64{"db": leak},
+			append(standardServices(), container("db", 12*gib)),
+			func(t *testing.T, s *sim) Decision {
+				t.Helper()
+				return one(t, s.run(20*time.Minute, 3, 45, map[string]uint64{"db": leak}))
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := newSim(episodeConfig(tt.mode), tt.svcs...)
+			s.run(5*time.Minute, 40, 0, tt.warm)
+			dangerAt := s.at
+			paged := tt.page(t, s)
+			if paged.Outcome.Kind == OutcomeDangerOver {
+				t.Fatalf("paging decision %+v is already danger_over", paged)
+			}
+			if !s.g.Episode().Paged {
+				t.Fatalf("episode %+v, want Paged", s.g.Episode())
+			}
+
+			// Clear for less than the recovery window: still the episode.
+			none(t, s.run(time.Minute, 40, 0, nil))
+			dec := one(t, s.run(time.Minute+2*time.Second, 40, 0, nil))
+			o := dec.Outcome
+			if dec.Act || o.Kind != OutcomeDangerOver || !o.Since.Equal(dangerAt) {
+				t.Fatalf("decision %+v, want danger_over since %v", dec, dangerAt)
+			}
+			if ep := s.g.Episode(); ep.State != StateIdle || ep.Paged {
+				t.Fatalf("episode %+v, want a fresh idle one", ep)
+			}
+			none(t, s.run(10*time.Minute, 40, 0, nil))
+		})
+	}
+}
+
+// TestDangerOverAfterAFailedAction covers research R11: action_failed pages
+// the operator too, so the episode ends with danger_over.
+func TestDangerOverAfterAFailedAction(t *testing.T) {
+	s := newSim(episodeConfig(ModeAct), standardServices()...)
+	s.run(5*time.Minute, 40, 0, webLeak())
+	dangerAt := s.at
+	dec := one(t, s.run(31*time.Second, 3, 35, webLeak()))
+	s.g.ActionDone(s.at, dec.Record, false)
+	if ep := s.g.Episode(); ep.State != StateReported || !ep.Paged {
+		t.Fatalf("episode %+v, want reported and Paged", ep)
+	}
+	o := one(t, s.run(3*time.Minute, 40, 0, nil)).Outcome
+	if o.Kind != OutcomeDangerOver || !o.Since.Equal(dangerAt) {
+		t.Fatalf("outcome %+v, want danger_over since %v", o, dangerAt)
+	}
+}
+
+// TestNoDangerOverWithoutAPage: an episode the guard fixed, or one that only
+// previewed in report mode, never paged the operator, so it ends silently.
+func TestNoDangerOverWithoutAPage(t *testing.T) {
+	t.Run("acted and recovered", func(t *testing.T) {
+		s := newSim(episodeConfig(ModeAct), standardServices()...)
+		s.run(5*time.Minute, 40, 0, webLeak())
+		one(t, s.run(31*time.Second, 3, 35, webLeak()))
+		none(t, s.run(5*time.Minute, 40, 0, nil))
+		if ep := s.g.Episode(); ep.State != StateIdle || ep.Paged {
+			t.Fatalf("episode %+v, want idle", ep)
+		}
+	})
+	t.Run("would restart preview", func(t *testing.T) {
+		s := newSim(episodeConfig(ModeReport), standardServices()...)
+		s.run(5*time.Minute, 40, 0, webLeak())
+		dec := one(t, s.run(20*time.Minute, 3, 35, webLeak()))
+		if dec.Outcome.Kind != OutcomeWouldRestart {
+			t.Fatalf("decision %+v, want would_restart", dec)
+		}
+		none(t, s.run(5*time.Minute, 40, 0, nil))
+		if ep := s.g.Episode(); ep.State != StateIdle {
+			t.Fatalf("episode %+v, want idle", ep)
+		}
+	})
+	t.Run("would stop preview", func(t *testing.T) {
+		act := newSim(episodeConfig(ModeAct), standardServices()...)
+		act.run(5*time.Minute, 40, 0, webLeak())
+		one(t, act.run(time.Minute, 3, 35, webLeak()))
+		s := newSim(episodeConfig(ModeReport), standardServices()...)
+		s.at = act.at.Add(time.Hour)
+		s.g.Restore(s.at, act.g.Export(act.at))
+		s.run(5*time.Minute, 40, 0, webLeak())
+		if dec := one(t, s.run(time.Minute, 3, 35, webLeak())); dec.Outcome.Kind != OutcomeWouldStop {
+			t.Fatalf("decision %+v, want would_stop", dec)
+		}
+		none(t, s.run(5*time.Minute, 40, 0, nil))
+	})
+}

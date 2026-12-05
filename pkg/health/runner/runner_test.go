@@ -1226,8 +1226,9 @@ func TestForgetClearsSilently(t *testing.T) {
 	c.set(health.CheckResult{Forget: []string{"temps/s1", "temps/unknown"}})
 	f.next(t)
 
-	if len(f.tlg.texts()) != sent {
-		t.Fatalf("Forget sent %q", f.tlg.texts()[sent:])
+	// Only the one CLEARED notice goes out: no RESOLVED, nothing for the unknown key.
+	if got := f.tlg.texts()[sent:]; len(got) != 1 || !strings.Contains(got[0], "CLEARED: temps/s1 no longer judged") {
+		t.Fatalf("Forget sent %q, want the one CLEARED notice", got)
 	}
 	if open := f.r.Snapshot().Open; len(open) != 0 {
 		t.Fatalf("open after forget = %+v", open)
@@ -1578,7 +1579,10 @@ func TestDroppedProblemNewStreakListed(t *testing.T) {
 	f.r.Push(context.Background(), "test", "first", "first")
 	f.r.Push(context.Background(), "test", "second", "second")
 
-	want := []string{undeliveredLine + host + ": first", host + ": second"}
+	want := []string{
+		undeliveredLine[:len(undeliveredLine)-1] + "RESOLVED: a ok (at 05:01)\n\n" + host + ": first",
+		host + ": second",
+	}
 	if got := f.tlg.texts(); !slices.Equal(got, want) {
 		t.Fatalf("sent = %q, want %q", got, want)
 	}
@@ -1608,7 +1612,10 @@ func TestDroppedResolvedListed(t *testing.T) {
 	f.r.Push(context.Background(), "test", "first", "first")
 	f.r.Push(context.Background(), "test", "second", "second")
 
-	want := []string{undeliveredLine + host + ": first", host + ": second"}
+	want := []string{
+		undeliveredLine[:len(undeliveredLine)-1] + "RESOLVED: a ok (at 05:00)\n\n" + host + ": first",
+		host + ": second",
+	}
 	if got := f.tlg.texts(); !slices.Equal(got, want) {
 		t.Fatalf("sent = %q, want %q", got, want)
 	}
@@ -2899,6 +2906,242 @@ func TestStopCheckpointPersistsItsRecovery(t *testing.T) {
 	}
 	if got := st.alertsOfKind(store.KindCheckerOK); len(got) != 1 {
 		t.Fatalf("checker_ok records = %+v, want the stop-time recovery stored", got)
+	}
+}
+
+// telegramFailingFixture is a runner whose Telegram fails from the first push;
+// mailer nil means no mail relay (the failure notice is only logged).
+func telegramFailingFixture(t *testing.T, st *fakeStore, mailer *fakeMailer) *fixture {
+	t.Helper()
+
+	if mailer != nil {
+		f := mailFixture(t, st, mailer)
+		f.tlg.setFail(true)
+
+		return f
+	}
+	f := newFixture(t, st)
+	f.r = New(Options{
+		Store: st, Host: host, Telegram: asTelegram(f.tlg), TelegramFailingAfter: 2 * time.Minute,
+		Maintenance: f.maint, Now: func() time.Time { return f.now }, Location: zone(),
+	})
+	f.tlg.setFail(true)
+
+	return f
+}
+
+// failTelegramUntilNotice fails Telegram from t0 and ticks until the notice is due.
+func failTelegramUntilNotice(t *testing.T, f *fixture) {
+	t.Helper()
+
+	f.r.Push(context.Background(), "ups", "test", "test")
+	f.tick(t)
+	for range 4 {
+		f.next(t)
+	}
+}
+
+func TestTelegramFailingEmailThenOKEmail(t *testing.T) {
+	st := &fakeStore{}
+	mailer := &fakeMailer{}
+	f := telegramFailingFixture(t, st, mailer)
+	failTelegramUntilNotice(t, f)
+	if mailer.count() != 1 || f.r.open.Len() != 1 {
+		t.Fatalf("emails = %q, open = %d, want the notice and one open entry", mailer.bodies, f.r.open.Len())
+	}
+
+	f.tlg.setFail(false)
+	f.next(t)
+
+	if n := countContaining(mailer.bodies, "CHECKER OK: notify: Telegram delivery OK (failed since 05:00)"); n != 1 {
+		t.Fatalf("OK emails = %d in %q, want 1", n, mailer.bodies)
+	}
+	if n := countContaining(f.tlg.texts(), "Telegram delivery OK"); n != 0 {
+		t.Fatalf("telegram got the OK: %q", f.tlg.texts())
+	}
+	if n := countContaining(f.st.alertTexts(), "Telegram delivery OK (failed since 05:00)"); n != 1 {
+		t.Fatalf("history = %q, want one checker_ok record", f.st.alertTexts())
+	}
+	if f.r.open.Len() != 0 {
+		t.Fatalf("open = %d, want 0", f.r.open.Len())
+	}
+	f.next(t)
+	if n := countContaining(mailer.bodies, "Telegram delivery OK"); n != 1 {
+		t.Fatalf("OK emails = %d, want it sent once", n)
+	}
+}
+
+func TestTelegramFailingLoggedOnlyThenOKLogged(t *testing.T) {
+	f := telegramFailingFixture(t, &fakeStore{}, nil)
+	failTelegramUntilNotice(t, f)
+	if f.r.open.Len() != 1 {
+		t.Fatalf("open = %d, want the entry opened for a logged-only notice", f.r.open.Len())
+	}
+
+	f.tlg.setFail(false)
+	f.next(t)
+
+	if n := countContaining(f.st.alertTexts(), "Telegram delivery OK (failed since 05:00)"); n != 1 {
+		t.Fatalf("history = %q, want the log recovery recorded", f.st.alertTexts())
+	}
+	if n := countContaining(f.tlg.texts(), "Telegram delivery OK"); n != 0 {
+		t.Fatalf("telegram got the OK: %q", f.tlg.texts())
+	}
+	if f.r.open.Len() != 0 {
+		t.Fatalf("open = %d, want 0", f.r.open.Len())
+	}
+}
+
+func TestTelegramShortFailureSendsNothing(t *testing.T) {
+	mailer := &fakeMailer{}
+	f := telegramFailingFixture(t, &fakeStore{}, mailer)
+	f.r.Push(context.Background(), "ups", "test", "test")
+	f.tick(t)
+	f.next(t) // 1m: below the 2m limit.
+	f.tlg.setFail(false)
+	f.next(t)
+	f.next(t)
+
+	if mailer.count() != 0 || f.r.open.Len() != 0 || countContaining(f.st.alertTexts(), "Telegram delivery") != 0 {
+		t.Fatalf("emails = %q, open = %d, history = %q, want nothing", mailer.bodies, f.r.open.Len(), f.st.alertTexts())
+	}
+}
+
+func TestTelegramRecoveryAfterARestart(t *testing.T) {
+	st := &fakeStore{}
+	mailer := &fakeMailer{}
+	f1 := telegramFailingFixture(t, st, mailer)
+	failTelegramUntilNotice(t, f1)
+
+	f2 := mailFixture(t, st, mailer)
+	f2.now = f1.now.Add(Tick)
+	f2.next(t) // loads state; Telegram works again.
+
+	if n := countContaining(mailer.bodies, "CHECKER OK: notify: Telegram delivery OK (failed since 05:00)"); n != 1 {
+		t.Fatalf("OK emails = %d in %q, want 1 after the restart", n, mailer.bodies)
+	}
+	if f2.r.open.Len() != 0 {
+		t.Fatalf("open = %d, want 0", f2.r.open.Len())
+	}
+}
+
+// TestDroppedResolvedAndCheckerOKListed: a RESOLVED or CHECKER OK dropped
+// undelivered is always listed ahead of the next message delivered to
+// Telegram (no reopen logic); an event stays log-only.
+func TestDroppedResolvedAndCheckerOKListed(t *testing.T) {
+	tests := []struct {
+		name string
+		msg  notify.QueuedMessage
+		want string
+	}{
+		{
+			"resolved",
+			notify.QueuedMessage{
+				ID: 1, CreatedAt: t0(), Channel: notify.ChannelTelegram, Kind: string(notify.KindResolved),
+				Key: "disks/a", Text: host + ": RESOLVED: a ok",
+			},
+			"Undelivered earlier:\nRESOLVED: a ok (at 05:00)\n\n" + host + ": first",
+		},
+		{
+			"checker ok",
+			notify.QueuedMessage{
+				ID: 2, CreatedAt: t0(), Channel: notify.ChannelTelegram, Kind: string(notify.KindCheckerOK),
+				Key: "disks/run/error", Text: host + ": CHECKER OK: disks: boom (since 05:00)",
+			},
+			"Undelivered earlier:\nCHECKER OK: disks: boom (since 05:00)\n\n" + host + ": first",
+		},
+		{
+			"event",
+			notify.QueuedMessage{
+				ID: 3, CreatedAt: t0(), Channel: notify.ChannelTelegram, Kind: string(notify.KindEvent),
+				Key: "disks/a", Text: host + ": something",
+			},
+			host + ": first",
+		},
+		{
+			"empty kind",
+			notify.QueuedMessage{
+				ID: 4, CreatedAt: t0(), Channel: notify.ChannelTelegram,
+				Key: "disks/a", Text: host + ": legacy",
+			},
+			host + ": first",
+		},
+		{
+			"unknown kind",
+			notify.QueuedMessage{
+				ID: 5, CreatedAt: t0(), Channel: notify.ChannelTelegram, Kind: "bogus",
+				Key: "disks/a", Text: host + ": mystery",
+			},
+			host + ": first",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newFixture(t, &fakeStore{})
+			f.r.dropped(tt.msg)
+
+			f.r.Push(context.Background(), "test", "first", "first")
+
+			if got := f.tlg.texts(); !slices.Equal(got, []string{tt.want}) {
+				t.Fatalf("sent = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestForgetOfAnOpenConditionSendsASilentClearedNotice: a 001 network key
+// forgotten while its PROBLEM was handed to the notifier gets the notice.
+func TestForgetOfAnOpenConditionSendsASilentClearedNotice(t *testing.T) {
+	st := &fakeStore{}
+	st.state.Conditions = []health.Condition{{Key: "network/router", Check: "network", Open: true}}
+	c := newFakeCheck(nil, "network", health.CheckResult{Forget: []string{"network/router"}})
+	f := newFixture(t, st, checkOf(c))
+	f.tick(t)
+
+	want := host + ": CLEARED: network/router no longer judged"
+	if got := f.tlg.texts(); len(got) != 1 || got[0] != want {
+		t.Fatalf("telegram = %q, want [%q]", got, want)
+	}
+	rts := f.tgAdapter.sentRoutes()
+	if len(rts) != 1 || rts[0] != (route.Route{Topic: route.TopicAlerts, Silent: true}) {
+		t.Fatalf("routes = %+v, want one silent Alerts route", rts)
+	}
+}
+
+// TestForgetWithAnEventReadingSendsNoClearedNotice: temps announces a gone
+// sensor itself, so the forget adds no second notice.
+func TestForgetWithAnEventReadingSendsNoClearedNotice(t *testing.T) {
+	st := &fakeStore{}
+	c := newFakeCheck(nil, "temps", reading("temps/s1", health.Bad, "s1 hot"))
+	f := newFixture(t, st, checkOf(c))
+	f.tick(t)
+
+	sent := len(f.tlg.texts())
+	c.set(health.CheckResult{
+		Readings: []health.Reading{{Key: "temps/s1", Verdict: health.Good, Text: "s1 gone", Kind: health.Event}},
+		Forget:   []string{"temps/s1"},
+	})
+	f.next(t)
+
+	got := f.tlg.texts()[sent:]
+	if countContaining(got, "CLEARED") != 0 || countContaining(got, "s1 gone") != 1 {
+		t.Fatalf("sent %q, want the gone event and no CLEARED", got)
+	}
+}
+
+func TestForgetOfAClosedConditionSendsNoClearedNotice(t *testing.T) {
+	st := &fakeStore{}
+	// A streak below its threshold: the condition exists but is not open.
+	st.state.Conditions = []health.Condition{{Key: "temps/s1", Check: "temps", BadFor: 1}}
+	c := newFakeCheck(nil, "temps", health.CheckResult{Forget: []string{"temps/s1"}})
+	f := newFixture(t, st, checkOf(c))
+	f.tick(t)
+
+	if got := f.tlg.texts(); len(got) != 0 {
+		t.Fatalf("sent %q, want nothing", got)
+	}
+	if !slices.Contains(st.alertKinds(), store.KindCleared) {
+		t.Fatalf("alert log = %v, want the cleared record still written", st.alertKinds())
 	}
 }
 

@@ -661,7 +661,12 @@ func TestFailedActionDoesNotCountTowardRepeat(t *testing.T) {
 	if len(calls) != 2 || calls[1].verb != "restart" {
 		t.Fatalf("actuator calls %+v, want a second restart, not a stop", calls)
 	}
-	if o := oneOutcome(t, s.outcomes()); o.Kind != OutcomeRestarted || !o.LastAction.IsZero() {
+	// The failed episode paged the operator, so its end is reported first.
+	got := s.outcomes()
+	if len(got) != 2 || got[0].Kind != OutcomeDangerOver {
+		t.Fatalf("outcomes %+v, want danger_over then a restart", got)
+	}
+	if o := got[1]; o.Kind != OutcomeRestarted || !o.LastAction.IsZero() {
 		t.Fatalf("outcome %+v, want a plain restart", o)
 	}
 }
@@ -801,8 +806,9 @@ func TestReportFullChannelDropsOldest(t *testing.T) {
 	}
 
 	got := s.outcomes()
-	if len(got) != 2 || s.l.dropped.Load() != 2 {
-		t.Fatalf("outcomes %+v, dropped %d; want the last two and two dropped", got, s.l.dropped.Load())
+	// Each of the four episodes reports no_culprit and, once clear, danger_over.
+	if len(got) != 2 || s.l.dropped.Load() != 6 {
+		t.Fatalf("outcomes %+v, dropped %d; want the last two and six dropped", got, s.l.dropped.Load())
 	}
 	if first := t0().Add(30 * time.Second); !got[1].At.After(got[0].At) || !got[0].At.After(first) {
 		t.Fatalf("outcomes at %v and %v, want the two newest", got[0].At, got[1].At)

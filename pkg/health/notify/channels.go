@@ -18,7 +18,7 @@ const (
 	KVSMSProblems = "notify.sms_problems"
 	KVUndelivered = "notify.undelivered"
 
-	// MaxUndelivered bounds the undelivered list; PROBLEMs listed while it
+	// MaxUndelivered bounds the undelivered list; messages listed while it
 	// is full are counted in Folded instead (R19).
 	MaxUndelivered = 50
 
@@ -163,19 +163,26 @@ func DecodeSMSProblems(v string) (SMSProblems, error) {
 	return s, nil
 }
 
-// UndeliveredProblem is a PROBLEM dropped from the queue undelivered whose
-// condition has since resolved or started a new streak (R19).
+// UndeliveredProblem is a message dropped from the queue undelivered: a PROBLEM
+// whose condition has since resolved or started a new streak (R19), or a
+// RESOLVED or CHECKER OK.
 type UndeliveredProblem struct {
 	Key string `json:"key"`
-	// Text is the condition text, plain (no host prefix, label or since).
+	// Kind is KindResolved or KindCheckerOK for a dropped RESOLVED or
+	// CHECKER OK; empty (or KindProblem) is a PROBLEM, as in lists stored
+	// before the kind existed.
+	Kind Kind `json:"kind,omitempty"`
+	// Text is the condition text, plain (no host prefix, label or since); for
+	// a CHECKER OK it is "<check>: <text> (since <since>)".
 	Text string `json:"text"`
-	// Since is the start of the problem streak; zero omits it.
+	// Since is the start of the problem streak, or when the dropped RESOLVED
+	// was created; zero omits it. A CHECKER OK has none.
 	Since     time.Time `json:"since,omitzero"`
 	DroppedAt time.Time `json:"dropped_at,omitzero"`
 }
 
-// Undelivered is the list of undelivered PROBLEMs (kv notify.undelivered).
-// Items holds at most MaxUndelivered, oldest first; PROBLEMs listed while it
+// Undelivered is the list of undelivered messages (kv notify.undelivered).
+// Items holds at most MaxUndelivered, oldest first; messages listed while it
 // is full are counted in Folded. Nothing leaves it until a delivered message
 // has shown it.
 type Undelivered struct {
@@ -184,7 +191,7 @@ type Undelivered struct {
 }
 
 // Shown is what a Prefix showed: the oldest Items items and Folded of the
-// counted PROBLEMs.
+// counted messages.
 type Shown struct {
 	Items  int
 	Folded int
@@ -206,7 +213,7 @@ func (u *Undelivered) Empty() bool { return len(u.Items) == 0 && u.Folded == 0 }
 // Prefix returns the HTML block to put ahead of the next Telegram message,
 // at most limit UTF-16 code units including its trailing blank line, and
 // what it shows. It is "Undelivered earlier:", then one line per item, oldest
-// first, as many as fit, then "… and N more undelivered PROBLEMs" when Folded
+// first, as many as fit, then "… and N more undelivered messages" when Folded
 // > 0; the counted line's space is reserved before the item lines. It is
 // empty when there is nothing to show or no room for it. now picks the since
 // format, as in the messages themselves.
@@ -218,7 +225,7 @@ func (u *Undelivered) Prefix(limit int, now time.Time) (string, Shown) {
 	head := undeliveredHeader + "\n"
 	var tail string
 	if u.Folded > 0 {
-		tail = "… and " + strconv.Itoa(u.Folded) + " more undelivered PROBLEMs\n"
+		tail = "… and " + strconv.Itoa(u.Folded) + " more undelivered messages\n"
 	}
 
 	used := utf16Len(head) + utf16Len(tail) + utf16Len("\n")
@@ -266,9 +273,17 @@ func (u *Undelivered) Ack(s Shown) {
 // (restored from a store older than migration 3) falls back to reading them
 // back from the rendered text (see renderedProblem).
 func undeliveredFrom(item QueuedMessage, host string, loc *time.Location, now time.Time) UndeliveredProblem {
+	kind := Kind(item.Kind)
 	text, since := item.Plain, item.Since
-	if text == "" {
-		text, since = renderedProblem(item, host, loc)
+	switch kind {
+	case KindResolved:
+		text, since = plainOrRendered(item, host, "RESOLVED: "), item.CreatedAt
+	case KindCheckerOK:
+		text, since = plainOrRendered(item, host, recoveredLabel), time.Time{}
+	case KindProblem, KindEvent, "":
+		if text == "" {
+			text, since = renderedProblem(item, host, loc)
+		}
 	}
 	if !since.IsZero() {
 		since = since.In(loc)
@@ -276,10 +291,27 @@ func undeliveredFrom(item QueuedMessage, host string, loc *time.Location, now ti
 
 	return UndeliveredProblem{
 		Key:       item.Key,
+		Kind:      kind,
 		Text:      truncate(strings.ToValidUTF8(text, "\uFFFD"), maxUndeliveredText),
 		Since:     since,
 		DroppedAt: now,
 	}
+}
+
+// plainOrRendered returns the plain text of a queued RESOLVED or CHECKER OK
+// without its label: the message's own text, or, for a message restored
+// without it, the rendered text without host prefix and label.
+func plainOrRendered(item QueuedMessage, host, label string) string {
+	if item.Plain != "" {
+		return strings.TrimPrefix(item.Plain, label)
+	}
+
+	text := item.Text
+	if item.Channel != ChannelSMS {
+		text = html.UnescapeString(text)
+	}
+
+	return strings.TrimPrefix(text, host+": "+label)
 }
 
 // renderedProblem reads the plain text and since back from a queued PROBLEM
@@ -342,8 +374,22 @@ func undeliveredLine(it UndeliveredProblem, now time.Time) string {
 		since = " (since " + formatSince(it.Since, now) + ")"
 	}
 
-	return "PROBLEM: " + html.EscapeString(strings.ToValidUTF8(it.Text, "�")) +
-		html.EscapeString(since) + ", no longer open\n"
+	text := html.EscapeString(strings.ToValidUTF8(it.Text, "�"))
+
+	switch it.Kind {
+	case KindResolved:
+		var at string
+		if !it.Since.IsZero() {
+			at = " (at " + html.EscapeString(formatSince(it.Since, now)) + ")"
+		}
+
+		return "RESOLVED: " + text + at + "\n"
+	case KindCheckerOK:
+		return recoveredLabel + text + "\n"
+	case KindProblem, KindEvent:
+	}
+
+	return "PROBLEM: " + text + html.EscapeString(since) + ", no longer open\n"
 }
 
 // Encode returns the kv value.

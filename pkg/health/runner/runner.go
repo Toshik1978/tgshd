@@ -256,6 +256,9 @@ type cycle struct {
 	now     time.Time
 	alerts  []health.Alert
 	cleared []store.Alert // silent clears (CheckResult.Forget), logged after the alerts
+	// notices are the silent CLEARED notices of forgotten open conditions,
+	// sent after the alerts.
+	notices []notify.Message
 	samples []store.SampleRow
 	fixes   []Fix
 	errs    []checkerErr
@@ -993,7 +996,7 @@ func (r *Runner) apply(c *cycle, chk health.Check, res health.CheckResult) {
 		}
 		c.alerts = append(c.alerts, a)
 	}
-	r.forget(c, chk.Name, res.Forget)
+	r.forget(c, chk.Name, res.Forget, res.Readings)
 	for _, s := range res.Samples {
 		c.samples = append(c.samples, store.SampleRow{At: c.now, Metric: s.Metric, Value: s.Value})
 	}
@@ -1048,7 +1051,11 @@ func (r *Runner) failErr(c *cycle, check string, err error) {
 // their cleared records; another check's condition is left alone. The record
 // reads "no longer judged", which fits a sensor that is gone or no longer
 // judged and a 001 network key alike.
-func (r *Runner) forget(c *cycle, check string, keys []string) {
+//
+// A forgotten condition whose PROBLEM was handed to the notifier (Open) gets a
+// silent CLEARED notice, unless the result carries an Event reading for that
+// key: that check announces the end itself, as temps does for a gone sensor.
+func (r *Runner) forget(c *cycle, check string, keys []string, readings []health.Reading) {
 	for _, key := range keys {
 		cond, ok := r.engine.Condition(key)
 		if !ok {
@@ -1060,7 +1067,17 @@ func (r *Runner) forget(c *cycle, check string, keys []string) {
 
 			continue
 		}
+		announced := slices.ContainsFunc(readings, func(rd health.Reading) bool {
+			return rd.Kind == health.Event && rd.Key == key
+		})
 		if r.engine.Clear(key) {
+			if cond.Open && !announced {
+				c.notices = append(c.notices, notify.Message{
+					Kind: notify.KindEvent, Check: check, Key: key,
+					Text:  "CLEARED: " + key + " no longer judged",
+					Route: route.Route{Topic: route.TopicAlerts, Silent: true},
+				})
+			}
 			r.notifier.ForgetEnded(func(k string) bool { return k == key })
 			c.cleared = append(c.cleared, store.Alert{
 				At: c.now, Kind: store.KindCleared, Check: check, Key: key, Text: "no longer judged",
@@ -1081,6 +1098,9 @@ func (r *Runner) dispatch(ctx context.Context, c *cycle) {
 			Since: a.StreakStart.In(r.opts.Location),
 			Mode:  notify.Mode(a.Mode),
 		})
+	}
+	for _, m := range c.notices {
+		_ = r.notifier.Notify(ctx, m)
 	}
 }
 
@@ -1295,7 +1315,16 @@ func (r *Runner) bad(key string) bool {
 // delivered to Telegram.
 func (r *Runner) dropped(m notify.QueuedMessage) {
 	r.logDrop(m)
-	if m.Kind != string(notify.KindProblem) {
+	kind := notify.Kind(m.Kind)
+	if kind == notify.KindResolved || kind == notify.KindCheckerOK {
+		// A dropped RESOLVED or CHECKER OK is always listed: only a PROBLEM
+		// can be raised again.
+		r.notifier.ListUndelivered(m)
+
+		return
+	}
+	if kind != notify.KindProblem {
+		// Events and empty or unknown kinds stay log-only.
 		return
 	}
 

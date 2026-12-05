@@ -39,6 +39,9 @@ const (
 	KindProblem  Kind = "problem"
 	KindResolved Kind = "resolved"
 	KindEvent    Kind = "event"
+	// KindCheckerOK is the notice that a checker error is over; its text
+	// carries its own "CHECKER OK: " label, so render adds none.
+	KindCheckerOK Kind = "checker_ok"
 )
 
 // Queue channels, as persisted in the queue table.
@@ -119,7 +122,7 @@ type QueuedMessage struct {
 	Channel   string
 	Text      string
 	Attempts  int
-	// Kind is "problem", "resolved" or "event"; the notifier always sets it.
+	// Kind is "problem", "resolved", "event" or "checker_ok"; the notifier always sets it.
 	Kind string
 	// Check and Key identify the condition a problem or resolved message is about.
 	Check string
@@ -237,7 +240,7 @@ func (n *Notifier) MarkTelegramReported(since time.Time) {
 }
 
 // ListUndelivered lists a PROBLEM dropped from the queue undelivered whose
-// condition is no longer open: its plain text and since go ahead of the next
+// condition is no longer open, or a dropped RESOLVED or CHECKER OK: its plain text and since go ahead of the next
 // message delivered to Telegram, and stay listed until one has shown them.
 func (n *Notifier) ListUndelivered(item QueuedMessage) {
 	n.mu.Lock()
@@ -789,7 +792,8 @@ func (n *Notifier) fallbackDueLocked() []QueuedMessage {
 	last := map[string]int64{}
 	for i := range n.queue {
 		item := &n.queue[i]
-		if item.Channel == ChannelTelegram && item.Kind != string(KindEvent) {
+		if item.Channel == ChannelTelegram && item.Kind != string(KindEvent) &&
+			item.Kind != string(KindCheckerOK) {
 			last[item.Key] = item.ID
 		}
 	}
@@ -949,7 +953,7 @@ func (n *Notifier) render(msg Message) (plain, rich string) {
 		}
 	case KindResolved:
 		label = "RESOLVED: "
-	case KindEvent:
+	case KindEvent, KindCheckerOK:
 	}
 
 	prefix := n.opts.Host + ": "

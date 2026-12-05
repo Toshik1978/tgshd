@@ -261,7 +261,8 @@ func (l *Loop) handle(ctx context.Context, now time.Time, dec Decision) {
 		dec.Outcome.Top = l.top()
 	case OutcomeWouldRestart, OutcomeWouldStop:
 		l.save(now)
-	case OutcomeRestarted, OutcomeStopped, OutcomeKilled, OutcomeProtected, OutcomeActionFailed:
+	case OutcomeRestarted, OutcomeStopped, OutcomeKilled, OutcomeProtected, OutcomeActionFailed,
+		OutcomeDangerOver:
 	}
 	if !dec.Act {
 		l.emit(dec.Outcome)

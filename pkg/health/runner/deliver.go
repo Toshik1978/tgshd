@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Toshik1978/tgshd/pkg/health/notify"
+	"github.com/Toshik1978/tgshd/pkg/health/recovery"
 	"github.com/Toshik1978/tgshd/pkg/telegram/route"
 )
 
@@ -296,7 +297,22 @@ func (d *deliveries) bind(o *Options) {
 // noticeTelegramFailing sends the one email notice of a Telegram delivery
 // failing for TelegramFailingAfter (FR-029). Do calls it after
 // the tick's deliveries, within its delivery window, so the tick's own failed
-// sends count and the email is bounded like every other send.
+// sends count and the email is bounded like every other send. A notice that
+// went out (or was only logged) opens a step entry under TelegramFailingKey;
+// a tick that ends with Telegram not failing recovers it ("Telegram delivery
+// OK") on the channels the notice used.
 func (r *Runner) noticeTelegramFailing() {
-	r.checker.TelegramFailing(r.opts.TelegramFailingAfter)
+	since := r.notifier.TelegramHealth().FailingSince
+	d, logged := r.checker.TelegramFailing(r.opts.TelegramFailingAfter)
+	if d.Any() || logged {
+		r.mu.Lock()
+		r.open.Open(notify.TelegramFailingKey, recovery.Entry{
+			Scope: recovery.ScopeStep, Check: "notify", Since: since, Text: "Telegram delivery OK",
+			Emailed: d.Email,
+		})
+		r.mu.Unlock()
+	}
+	if h := r.notifier.TelegramHealth(); !h.Failing() {
+		r.recoverStep(notify.TelegramFailingKey)
+	}
 }

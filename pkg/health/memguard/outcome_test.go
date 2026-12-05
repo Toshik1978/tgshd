@@ -211,6 +211,18 @@ func TestMessage(t *testing.T) {
 			"memory: could not restart web-app (31 GB): docker: boom; host 3% available",
 		},
 		{
+			"danger over",
+			Outcome{Kind: OutcomeDangerOver, At: ranAway, Since: lastAction.Add(30 * time.Minute)},
+			"memory/guard/host", health.ModeTelegram,
+			"memory guard: danger over (since 10:30)",
+		},
+		{
+			"danger over began on an earlier day",
+			Outcome{Kind: OutcomeDangerOver, At: ranAway, Since: ranAway.Add(-25 * time.Hour)},
+			"memory/guard/host", health.ModeTelegram,
+			"memory guard: danger over (since 31 Dec 11:10)",
+		},
+		{
 			"action failed without error",
 			Outcome{Kind: OutcomeActionFailed, Action: ActionKill, Culprit: web, AvailablePct: 3},
 			"memory/guard/web-app", health.ModeSMS,
