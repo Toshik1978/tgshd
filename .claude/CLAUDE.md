@@ -88,6 +88,7 @@ group, gated behind an env-var check in `main()`.
 | `pkg/health/memguard` | Pure memory-guard decision loop: danger detection, culprit choice, restart/stop/kill actions, episode state (no I/O; actuator, reporter and clock are interfaces) |
 | `pkg/health/check/memory` | `memory` check: available/swap/pressure, per-service growth, container memory-limit audit |
 | `pkg/health/detail` | Pure value detail for `http`/`command` checks: value extraction by JSON path or RE2 capture, format/decimals rendering, secret masking and sanitising, limit verdict |
+| `pkg/health/recovery` | Pure checker-error recovery tracker: open errors, consecutive clean completed runs (2, plus the check's `resolve_after`; the daemon's own steps on the first success), encode/decode for kv `health.checker.open` so recovery survives restarts (no I/O) |
 | `pkg/health/store` | SQLite state and history store that survives restarts |
 | `pkg/health/check/*` | One pure package per check type (`network`, `ups`, `disks`, `temps`, `kernel`, `memory`, `containers`, `httpcheck`, `freshness`, `command`, `modemprobe`); I/O behind small source interfaces |
 | `pkg/host/*` | Thin host adapters behind the check sources: `smartctl`, `nvidia`, `hwmon`, `edac`, `kmsg`, `sysfs`, `docker`, `execprobe`, `journal` (`journalctl`, previous-boot kernel tail), `procmem` (`/proc` memory, pressure, per-process RSS), `cgroupmem` (cgroup v2 service memory, `cgroup.kill`), `systemctl` (restart/stop units), `httpstamp` (freshness stamp over HTTP), `lockfile` (heartbeat and state lock) |

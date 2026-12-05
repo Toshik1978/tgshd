@@ -112,8 +112,8 @@ the channels they went on.
 
 ## Phase 7: Polish & Cross-Cutting
 
-- [ ] T022 Update .claude/CLAUDE.md package map with `pkg/health/recovery` and the checker-error recovery note; in README.md add CHECKER OK, CLEARED and memory-guard danger over to the message/topic table (silent, Alerts topic) and one sentence on checker-error recovery (2 clean runs, survives restart)
-- [ ] T023 Run the gates from quickstart.md: `task lint` (0 issues), `task test:coverage` (80% floor), `CGO_ENABLED=0 task build`; scan the diff for real host data (Constitution VI)
+- [x] T022 Update .claude/CLAUDE.md package map with `pkg/health/recovery` and the checker-error recovery note; in README.md add CHECKER OK, CLEARED and memory-guard danger over to the message/topic table (silent, Alerts topic) and one sentence on checker-error recovery (2 clean runs, survives restart)
+- [x] T023 Run the gates from quickstart.md: `task lint` (0 issues), `task test:coverage` (80% floor), `CGO_ENABLED=0 task build`; scan the diff for real host data (Constitution VI)
 
 ---
 

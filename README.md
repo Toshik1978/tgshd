@@ -139,7 +139,7 @@ it.
 | Message | Topic | Silent |
 | :--- | :--- | :--- |
 | PROBLEM, CHECKER ERROR | alerts | no |
-| RESOLVED, checker recovered | alerts | yes |
+| RESOLVED, CHECKER OK (checker recovered), CLEARED (open condition no longer judged), memory guard `danger over` | alerts | yes |
 | Fix action, memory-guard action, drive retired | alerts | no |
 | Delivery-channel failure notice, message with the "Undelivered earlier:" backlog | alerts | no |
 | Incoming SMS (gammu inbox, modem) | SMS | no |
@@ -470,6 +470,18 @@ that leaves the retry queue undelivered is never dropped silently: its
 condition is reopened so it is raised again, or it is listed under
 `Undelivered earlier:` in the next delivered message (up to 50 listed, the rest
 counted in a line that is always shown).
+
+**Checker-error recovery.** A checker error ends with one silent `CHECKER OK:
+<check>: <first text> (since <time>)` on the Alerts topic (also by email when
+the error was emailed) after 2 clean completed runs of its check, plus the
+check's `resolve_after`; the daemon's own steps recover on the first success.
+The open list survives restarts and recoveries appear in `/history` as
+`CHECKER OK`. A dropped RESOLVED or CHECKER OK is listed under `Undelivered
+earlier:`. When Telegram works again after failing, one email says
+`Telegram delivery OK`. An open condition whose check is no longer judged gets
+a silent `CLEARED: <key> no longer judged`. After a memory-guard episode that
+paged, the guard sends a silent `memory guard: danger over`. An NVIDIA
+driver/library mismatch is its own checker error, `temps/gpu/driver`.
 
 **Sleeping drives.** `disks` never wakes a drive on a routine read. A drive
 whose last successful read is older than `disks.force_read_after` is read even
