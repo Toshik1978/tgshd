@@ -1598,7 +1598,10 @@ func TestSpareAtDriveThreshold(t *testing.T) {
 					t.Fatal("no health log in the drive JSON")
 				}
 				delete(log, "available_spare_threshold")
-				out, _ := json.Marshal(m)
+				out, err := json.Marshal(m)
+				if err != nil {
+					t.Fatal(err)
+				}
 				src.runs["nvme0n1"] = output{stdout: out}
 			}
 			cfg := disksCfg()

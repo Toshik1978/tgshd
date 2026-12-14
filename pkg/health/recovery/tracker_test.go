@@ -49,7 +49,7 @@ func TestOpenMerge(t *testing.T) {
 	)
 
 	got, _ := tr.Get("k")
-	if got.Since != t0() || got.Text != "first" {
+	if !got.Since.Equal(t0()) || got.Text != "first" {
 		t.Errorf("Since/Text not kept: %+v", got)
 	}
 	if !got.Telegram || !got.Emailed {
@@ -144,7 +144,7 @@ func TestRestore(t *testing.T) {
 		t.Fatalf("Len = %d", tr.Len())
 	}
 	both, _ := tr.Get("both")
-	if both.Since != t0().Add(-time.Hour) || both.Text != "mem" || both.Clean != 0 {
+	if !both.Since.Equal(t0().Add(-time.Hour)) || both.Text != "mem" || both.Clean != 0 {
 		t.Errorf("memory did not win: %+v", both)
 	}
 	if !both.Telegram || !both.Emailed {

@@ -1169,9 +1169,10 @@ func TestHTTPValueDetailMasksURLSecrets(t *testing.T) {
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, pass, _ := r.BasicAuth()
-		_ = json.NewEncoder(w).Encode(map[string]string{
-			"echo": r.URL.Query().Get("token") + "/" + pass,
-		})
+		body := map[string]string{"echo": r.URL.Query().Get("token") + "/" + pass}
+		if err := json.NewEncoder(w).Encode(body); err != nil {
+			t.Errorf("encode: %v", err)
+		}
 	}))
 	t.Cleanup(srv.Close)
 
