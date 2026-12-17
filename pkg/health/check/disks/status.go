@@ -30,8 +30,8 @@ type DriveStatus struct {
 	UnreadableSince time.Time
 
 	// Temperature, Wear (percent used), Spare and SpareThreshold (the drive's
-	// own) are from the last successful read since the daemon started; nil
-	// when the drive reported no such value or has not been read since.
+	// own) are from the last successful read, also one before a restart; nil when
+	// the drive reported no such value.
 	Temperature    *int
 	Wear           *int
 	Spare          *int
@@ -46,8 +46,7 @@ type DriveStatus struct {
 	// SelfTestNewestAge is how long before the last read the newest finished
 	// self-test ran. It is power-on time (the drive's lifetime hours then
 	// and now), not calendar time: a drive that was off for a while ages
-	// less. Nil when either hour count is unknown (after a restart, until
-	// the next read).
+	// less. Nil when either hour count is unknown.
 	SelfTestNewestAge *time.Duration
 	// SelfTestPassObserved is false while no pass has been newly observed
 	// since the drive was first seen: a pass in the log adopted at first
@@ -64,28 +63,32 @@ type DriveStatus struct {
 	SelfTestFormat SelfTestFormat
 }
 
-// liveValues are the readings of a drive's last successful read that the
-// baseline does not keep. They live in memory only.
-type liveValues struct {
-	temperature, wear, spare, spareThreshold *int
-	powerOnHours                             *int64
+// lastValues are the readings of a drive's last successful read. They are kept
+// in the baseline, so the status has them right after a restart; a field is
+// nil when the read lacked the value.
+type lastValues struct {
+	Temperature    *int   `json:"temperature,omitempty"`
+	Wear           *int   `json:"wear,omitempty"`
+	Spare          *int   `json:"spare,omitempty"`
+	SpareThreshold *int   `json:"spare_threshold,omitempty"`
+	PowerOnHours   *int64 `json:"power_on_hours,omitempty"`
 }
 
-// noteLive remembers the values of a successful read; a value the read lacked
-// is forgotten, so it is never shown stale.
-func (c *Check) noteLive(rep *Report) {
-	lv := liveValues{
-		temperature: copyInt(rep.Temperature), wear: copyInt(rep.PercentageUsed),
-		spare: copyInt(rep.AvailableSpare), spareThreshold: copyInt(rep.SpareThreshold),
+// noteValues remembers the values of a successful read; a value the read
+// lacked is forgotten, so it is never shown stale.
+func (b *baseline) noteValues(rep *Report) {
+	v := lastValues{
+		Temperature: copyInt(rep.Temperature), Wear: copyInt(rep.PercentageUsed),
+		Spare: copyInt(rep.AvailableSpare), SpareThreshold: copyInt(rep.SpareThreshold),
 	}
-	if lv.temperature != nil && !plausibleTemp(*lv.temperature) {
-		lv.temperature = nil
+	if v.Temperature != nil && !plausibleTemp(*v.Temperature) {
+		v.Temperature = nil
 	}
 	if rep.PowerOnHours != nil {
 		h := *rep.PowerOnHours
-		lv.powerOnHours = &h
+		v.PowerOnHours = &h
 	}
-	c.live[rep.Serial] = lv
+	b.data.LastValues = v
 }
 
 func copyInt(v *int) *int {
@@ -110,15 +113,15 @@ func (c *Check) Status() []DriveStatus {
 		if b.retired {
 			continue
 		}
-		live := c.live[serial]
+		last := &b.data.LastValues
 		s := DriveStatus{
 			Serial: b.serial, Model: b.model, Bus: Bus(b.bus),
 			Transport: b.data.Transport, Node: b.data.Node, Health: b.data.Health,
 			LastReadAt:      b.lastSeen,
 			AsleepSince:     unixTime(b.data.AsleepSince),
 			UnreadableSince: unixTime(b.data.UnreadableSince),
-			Temperature:     copyInt(live.temperature), Wear: copyInt(live.wear),
-			Spare: copyInt(live.spare), SpareThreshold: copyInt(live.spareThreshold),
+			Temperature:     copyInt(last.Temperature), Wear: copyInt(last.Wear),
+			Spare: copyInt(last.Spare), SpareThreshold: copyInt(last.SpareThreshold),
 			WearLimit: c.cfg.WearPercent, SpareFloor: c.cfg.SpareFloorPercent,
 			SelfTestPassAge:      SelfTestAge(b.data.SelfTestOKAt, b.firstSeen, now),
 			SelfTestReadable:     b.data.SelfTestFormat == SelfTestFormatOK,
@@ -128,7 +131,7 @@ func (c *Check) Status() []DriveStatus {
 		if n := b.data.SelfTestNewest; n != nil {
 			cp := *n
 			s.SelfTestNewest = &cp
-			s.SelfTestNewestAge = newestAge(n.Hours, live.powerOnHours, Bus(b.bus) == BusATA)
+			s.SelfTestNewestAge = newestAge(n.Hours, last.PowerOnHours, Bus(b.bus) == BusATA)
 		}
 		out = append(out, s)
 	}

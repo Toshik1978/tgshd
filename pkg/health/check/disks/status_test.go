@@ -139,8 +139,34 @@ func TestStatusUnreadableSince(t *testing.T) {
 	}
 }
 
-// TestStatusFromRestoredBaselines: after a restart only the baseline is known,
-// so values read live are absent, and a self-test format that is not ok is
+// TestStatusSurvivesRestart: the last read's values are part of the baseline,
+// so the status is the same right after a restart, before the next read.
+func TestStatusSurvivesRestart(t *testing.T) {
+	src := &fakeSource{}
+	src.set("nvme0n1", nvme(serialNVMe))
+	src.set("sda", sata(serialSATA))
+	clk := newClock()
+	c := newLoaded(src, disksCfg(), nil, clk.now)
+	if res := c.Run(t.Context()); res.Err != nil {
+		t.Fatalf("run: %v", res.Err)
+	}
+
+	restarted := New(src, disksCfg(), nil, clk.now)
+	restarted.LoadBaselines(c.Baselines())
+
+	for _, serial := range []string{serialNVMe, serialSATA} {
+		before, after := statusOf(t, c, serial), statusOf(t, restarted, serial)
+		if before.Temperature == nil || before.SelfTestNewestAge == nil {
+			t.Fatalf("%s: no values before the restart: %+v", serial, before)
+		}
+		if !equalStatus(after, before) {
+			t.Errorf("%s after a restart = %+v\nwant %+v", serial, after, before)
+		}
+	}
+}
+
+// TestStatusFromRestoredBaselines: a baseline stored before the last read's
+// values were recorded (an upgrade) has none, so they are absent, and a self-test format that is not ok is
 // reported as unreadable. Retired drives are not listed.
 func TestStatusFromRestoredBaselines(t *testing.T) {
 	seen := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
@@ -174,7 +200,7 @@ func TestStatusFromRestoredBaselines(t *testing.T) {
 		t.Error("SelfTestReadable = true for an unsupported log")
 	}
 	if got.Temperature != nil || got.Wear != nil || got.Spare != nil {
-		t.Errorf("live values present after a restore: %+v", got)
+		t.Errorf("values present without a stored reading: %+v", got)
 	}
 	if want := clk.now().Sub(seen.Add(24 * time.Hour)); got.SelfTestPassAge != want {
 		t.Errorf("SelfTestPassAge = %v, want %v", got.SelfTestPassAge, want)
@@ -255,9 +281,9 @@ func TestStatusSelfTestNewestAge(t *testing.T) {
 		t.Fatalf("newest = %+v, age = %v, want failed 10h ago", got.SelfTestNewest, got.SelfTestNewestAge)
 	}
 
-	// After a restart there are no live hours: the age is unknown.
+	// A baseline stored before the hours were recorded: the age is unknown.
 	c.mu.Lock()
-	c.live = map[string]liveValues{}
+	c.bases[serialSATA].data.LastValues = lastValues{}
 	c.mu.Unlock()
 	if got := statusOf(t, c, serialSATA); got.SelfTestNewestAge != nil {
 		t.Errorf("age = %v, want nil without the current power-on hours", got.SelfTestNewestAge)

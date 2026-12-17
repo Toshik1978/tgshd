@@ -116,9 +116,6 @@ type Check struct {
 	loaded bool // LoadBaselines was called; Run refuses to work before
 	bases  map[string]*baseline
 	hot    map[string]*streak
-	// live holds the last successful read's values the baseline does not
-	// keep (see Status); in memory only.
-	live map[string]liveValues
 	// excludedNodes maps the node an excluded drive was last read from to
 	// its serial, so that drive asleep there is credited to it (see
 	// noteNodes and noteRead for when a credit is dropped).
@@ -168,6 +165,10 @@ type baselineData struct {
 	SelfTestFormat SelfTestFormat `json:"selftest_format,omitempty"`
 	// Health is the last read's SMART verdict: ok, failing or unknown.
 	Health string `json:"health,omitempty"`
+	// LastValues are the last read's temperature, wear, spare and power-on
+	// hours, for status until the next read. Empty in a baseline stored before
+	// they were recorded.
+	LastValues lastValues `json:"last_values,omitzero"`
 	// Node is the device node the drive was last read from; it attributes an
 	// unreadable node to its drive.
 	Node string `json:"node,omitempty"`
@@ -240,7 +241,7 @@ func New(src Source, disks config.Disks, temps *config.Temperatures, now func() 
 
 	c := &Check{
 		src: src, cfg: disks, temps: temps, now: now, exclude: exclude, log: zap.NewNop(),
-		bases: map[string]*baseline{}, hot: map[string]*streak{}, live: map[string]liveValues{},
+		bases: map[string]*baseline{}, hot: map[string]*streak{},
 		excludedNodes: map[string]string{}, asleepSince: map[string]time.Time{},
 		orphanForcedAt: map[string]time.Time{},
 	}
@@ -317,7 +318,6 @@ func (c *Check) LoadBaselines(bases []store.Baseline) {
 	c.loaded = true
 	c.bases = make(map[string]*baseline, len(bases))
 	c.hot = map[string]*streak{}
-	c.live = map[string]liveValues{}
 	for i := range bases {
 		sb := &bases[i]
 		b := &baseline{
@@ -706,7 +706,7 @@ func (c *Check) track(now time.Time, p *probe) (*baseline, bool) {
 func (c *Check) judgeDrive(r *result, now time.Time, b *baseline, rep *Report, fresh bool) {
 	serial, name := rep.Serial, label(b)
 
-	c.noteLive(rep)
+	b.noteValues(rep)
 	c.judgeVerdict(r, b, rep)
 	c.judgeNVMe(r, name, rep)
 	// A section the read lacked judges nothing: the conditions it feeds keep

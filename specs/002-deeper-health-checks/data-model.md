@@ -57,6 +57,7 @@ fields from a newer build are ignored; missing fields read as zero values.
 | `asleep_since` | int64 | First run that found the drive asleep since its last read; 0 when awake |
 | `forced_read_at` | int64 | Last forced read attempt, successful or not; 0 when never (R4) |
 | `health` | string | `ok`, `failing` or `unknown`: the last read's verdict, for `/disks` (R2) |
+| `last_values` | {temperature, wear, spare, spare_threshold, power_on_hours} | The last successful read's values, for `/disks` after a restart; a value the read lacked is absent |
 | `unreadable_since` | int64 | First failed read (or forced read) since the last successful read; 0 otherwise |
 | `transport` | string | `nvme`, `sata`, `sas`, `usb`, `other` (R5) |
 
