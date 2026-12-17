@@ -162,7 +162,8 @@ func Disks(drives []Drive, stats []store.MetricStats) string {
 	return Truncate(strings.Join(lines, "\n"))
 }
 
-// line renders one drive for /disks.
+// line renders one drive for /disks. The parts are escaped too: an age under a
+// minute reads "<1 m ago", which Telegram would reject as an HTML tag.
 func (d *Drive) line(byName map[string]store.MetricStats, written string) string {
 	parts := []string{
 		"health " + d.health(),
@@ -186,7 +187,7 @@ func (d *Drive) line(byName map[string]store.MetricStats, written string) string
 	}
 
 	return fmt.Sprintf("%s %s %s …%s: %s", escape(d.Node), escape(d.Bus), escape(d.Model),
-		escape(tail(d.Serial)), strings.Join(parts, ", "))
+		escape(tail(d.Serial)), escape(strings.Join(parts, ", ")))
 }
 
 // hasSpare tells whether the drive reports an available spare: NVMe only.

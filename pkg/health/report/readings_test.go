@@ -92,14 +92,14 @@ func TestDisks(t *testing.T) {
 			stats,
 			"nvme0n1 NVMe Example &lt;NVMe&gt; SSD …0001: health OK, wear 7% (7d 3/5/7), " +
 				"spare 100% (floor 20%, drive 10%), temp 38°C (7d 35/38/44), written 7d 500 GB, " +
-				"self-test passed 12 d ago, last read <1 m ago",
+				"self-test passed 12 d ago, last read &lt;1 m ago",
 		},
 		{
 			"nil values read unknown, never 0",
 			with(nvme, func(d *Drive) { d.Temp, d.Wear, d.Spare, d.SpareThreshold = nil, nil, nil, nil }), nil,
 			"nvme0n1 NVMe Example &lt;NVMe&gt; SSD …0001: health OK, wear unknown, " +
 				"spare unknown (floor 20%, drive unknown), temp unknown, written 7d n/a, " +
-				"self-test passed 12 d ago, last read <1 m ago",
+				"self-test passed 12 d ago, last read &lt;1 m ago",
 		},
 		{
 			"sata ssd has wear and no spare",
@@ -109,43 +109,43 @@ func TestDisks(t *testing.T) {
 			}},
 			nil,
 			"sda ATA Example SSD …1234: health unknown, wear 12%, temp 34°C, written 7d n/a, " +
-				"self-test none (first seen <1 m ago), last read 5 h ago",
+				"self-test none (first seen &lt;1 m ago), last read 5 h ago",
 		},
 		{
 			"failed self-test with an age",
 			with(nvme, func(d *Drive) { d.SelfTest.Result, d.SelfTest.NewestAge = "failed", new(3*day) }), nil,
 			"nvme0n1 NVMe Example &lt;NVMe&gt; SSD …0001: health OK, wear 7%, spare 100% (floor 20%, drive 10%), " +
-				"temp 38°C, written 7d n/a, self-test failed 3 d ago, last read <1 m ago",
+				"temp 38°C, written 7d n/a, self-test failed 3 d ago, last read &lt;1 m ago",
 		},
 		{
 			"passed uses the power-on age when known",
 			with(nvme, func(d *Drive) { d.SelfTest.NewestAge = new(2 * day) }), nil,
 			"nvme0n1 NVMe Example &lt;NVMe&gt; SSD …0001: health OK, wear 7%, spare 100% (floor 20%, drive 10%), " +
-				"temp 38°C, written 7d n/a, self-test passed 2 d ago, last read <1 m ago",
+				"temp 38°C, written 7d n/a, self-test passed 2 d ago, last read &lt;1 m ago",
 		},
 		{
 			"passed before first seen",
 			with(nvme, func(d *Drive) { d.SelfTest.Unobserved = true }), nil,
 			"nvme0n1 NVMe Example &lt;NVMe&gt; SSD …0001: health OK, wear 7%, spare 100% (floor 20%, drive 10%), " +
-				"temp 38°C, written 7d n/a, self-test passed before first seen 12 d ago, last read <1 m ago",
+				"temp 38°C, written 7d n/a, self-test passed before first seen 12 d ago, last read &lt;1 m ago",
 		},
 		{
 			"failed self-test",
 			with(nvme, func(d *Drive) { d.SelfTest.Result = "failed" }), nil,
 			"nvme0n1 NVMe Example &lt;NVMe&gt; SSD …0001: health OK, wear 7%, spare 100% (floor 20%, drive 10%), " +
-				"temp 38°C, written 7d n/a, self-test failed, last read <1 m ago",
+				"temp 38°C, written 7d n/a, self-test failed, last read &lt;1 m ago",
 		},
 		{
 			"first seen",
 			with(nvme, func(d *Drive) { d.SelfTest = SelfTest{Format: "ok", Age: 5 * 24 * time.Hour} }), nil,
 			"nvme0n1 NVMe Example &lt;NVMe&gt; SSD …0001: health OK, wear 7%, spare 100% (floor 20%, drive 10%), " +
-				"temp 38°C, written 7d n/a, self-test none (first seen 5 d ago), last read <1 m ago",
+				"temp 38°C, written 7d n/a, self-test none (first seen 5 d ago), last read &lt;1 m ago",
 		},
 		{
 			"unsupported log is not readable",
 			with(nvme, func(d *Drive) { d.SelfTest = SelfTest{Format: "unsupported"} }), nil,
 			"nvme0n1 NVMe Example &lt;NVMe&gt; SSD …0001: health OK, wear 7%, spare 100% (floor 20%, drive 10%), " +
-				"temp 38°C, written 7d n/a, self-test not readable, last read <1 m ago",
+				"temp 38°C, written 7d n/a, self-test not readable, last read &lt;1 m ago",
 		},
 		{
 			"sas is never readable",
@@ -154,13 +154,13 @@ func TestDisks(t *testing.T) {
 			}),
 			nil,
 			"nvme0n1 SCSI Example &lt;NVMe&gt; SSD …0001: health OK, wear 7%, temp 38°C, written 7d n/a, " +
-				"self-test not readable, last read <1 m ago",
+				"self-test not readable, last read &lt;1 m ago",
 		},
 		{
 			"empty format is not read yet, not unreadable",
 			with(nvme, func(d *Drive) { d.SelfTest = SelfTest{} }), nil,
 			"nvme0n1 NVMe Example &lt;NVMe&gt; SSD …0001: health OK, wear 7%, spare 100% (floor 20%, drive 10%), " +
-				"temp 38°C, written 7d n/a, self-test not read yet, last read <1 m ago",
+				"temp 38°C, written 7d n/a, self-test not read yet, last read &lt;1 m ago",
 		},
 		{
 			"asleep and unreadable",
