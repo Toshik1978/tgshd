@@ -53,9 +53,9 @@ func (w *worker) Do(ctx context.Context) error {
 	//nolint:gocritic // rangeValCopy: iterating messages by value keeps the loop simple; the copy is cheap enough here.
 	for _, m := range messages {
 		text := "<b>SMS</b>\n\n"
-		text += fmt.Sprintf("<i>From</i>: %s\n", m.Number)
+		text += fmt.Sprintf("<i>From</i>: %s\n", escapeText(m.Number))
 		text += fmt.Sprintf("<i>Date</i>: %s\n\n", decodeDate(m.Date).Format(time.RFC1123))
-		text += decodeMessage(m.Content)
+		text += escapeText(decodeMessage(m.Content))
 
 		errs = append(errs, w.publisher.Publish(ctx, w.dest, text))
 	}

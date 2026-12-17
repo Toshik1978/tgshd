@@ -191,3 +191,29 @@ func TestWorker_Do_EmptySmsList(t *testing.T) {
 		t.Errorf("Publish called %d times, want 0", len(pub.calls))
 	}
 }
+
+// TestWorker_Do_EscapesHTML: Telegram rejects a message with a stray "<", and
+// the SMS is already deleted from the modem by then.
+func TestWorker_Do_EscapesHTML(t *testing.T) {
+	pub := &fakePublisher{}
+	conn := &fakeZTE{sms: []zte.Sms{{
+		Number:  "A&B <x>",
+		Content: "003C0031002000260020003E", // "<1 & >"
+		Date:    "2024,1,2,3,4,5",
+	}}}
+	w := NewWorker(zap.NewNop(), pub, route.Destination{ChatID: 1}, conn)
+
+	if err := w.Do(context.Background()); err != nil {
+		t.Fatalf("Do() unexpected error: %v", err)
+	}
+	if len(pub.calls) != 1 {
+		t.Fatalf("Publish called %d times, want 1", len(pub.calls))
+	}
+	msg := pub.calls[0].msg
+	if !strings.Contains(msg, "<i>From</i>: A&amp;B &lt;x&gt;\n") {
+		t.Errorf("sender is not escaped: %q", msg)
+	}
+	if !strings.HasSuffix(msg, "\n\n&lt;1 &amp; &gt;") {
+		t.Errorf("text is not escaped: %q", msg)
+	}
+}
