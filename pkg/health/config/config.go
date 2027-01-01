@@ -19,7 +19,7 @@ import (
 	"strings"
 	"time"
 
-	"go.yaml.in/yaml/v3"
+	"go.yaml.in/yaml/v4"
 
 	"github.com/Toshik1978/tgshd/pkg/health/detail"
 )
@@ -361,23 +361,22 @@ func entryLabel(section string, index int, item *yaml.Node) string {
 // it reports is meaningless; it is replaced by the line of the offending key
 // when that can be found, or else by the line where the entry starts.
 func decodeReason(err error, node *yaml.Node) string {
-	var typeErr *yaml.TypeError
-	if !errors.As(err, &typeErr) {
+	loadErrs, ok := errors.AsType[*yaml.LoadErrors](err)
+	if !ok {
+		// A load error's text carries the decoder's line; its message does not.
+		if loadErr, ok := errors.AsType[*yaml.LoadError](err); ok {
+			err = errors.New(loadErr.Message)
+		}
+
 		return fmt.Sprintf("line %d: %s", node.Line, oneLine(err))
 	}
 
-	parts := make([]string, 0, len(typeErr.Errors))
+	parts := make([]string, 0, len(loadErrs.Errors))
 
-	for _, msg := range typeErr.Errors {
-		if rest, ok := strings.CutPrefix(msg, "line "); ok {
-			if _, after, found := strings.Cut(rest, ": "); found {
-				msg = after
-			}
-		}
-
+	for _, e := range loadErrs.Errors {
 		line := node.Line
 
-		if f, ok := strings.CutPrefix(msg, "field "); ok {
+		if f, ok := strings.CutPrefix(e.Message, "field "); ok {
 			if key, _, found := strings.Cut(f, " not found"); found {
 				if l := keyLine(node, key); l > 0 {
 					line = l
@@ -385,7 +384,7 @@ func decodeReason(err error, node *yaml.Node) string {
 			}
 		}
 
-		parts = append(parts, fmt.Sprintf("line %d: %s", line, msg))
+		parts = append(parts, fmt.Sprintf("line %d: %s", line, e.Message))
 	}
 
 	return strings.Join(parts, "; ")

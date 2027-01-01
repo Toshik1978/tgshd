@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"go.yaml.in/yaml/v3"
+	"go.yaml.in/yaml/v4"
 
 	"github.com/Toshik1978/tgshd/pkg/health/config"
 )
@@ -257,7 +257,7 @@ func TestEntryErrors(t *testing.T) {
 			"summary_group",
 		},
 		{"unknown key in section", "ups: {bogus: 1}", "ups", "bogus"},
-		{"wrong type", "disks: {wear_percent: lots}", "disks", "cannot unmarshal"},
+		{"wrong type", "disks: {wear_percent: lots}", "disks", "cannot construct"},
 		{"wear range", "disks: {wear_percent: 150}", "disks", "wear_percent"},
 		{"max age zero", "disks: {selftest_max_age: 0}", "disks", "selftest_max_age"},
 		{"spare floor low", "disks: {spare_floor_percent: -1}", "disks", "spare_floor_percent"},
@@ -576,6 +576,19 @@ func TestRealLineNumbers(t *testing.T) {
 	}
 	if !strings.HasPrefix(errs[1].Reason, "line 7: ") {
 		t.Errorf("validation reason = %q", errs[1].Reason)
+	}
+}
+
+// TestDecoderLineIsDropped: the decoder runs over a re-encoded copy, so its own
+// line number must not appear next to the real one.
+func TestDecoderLineIsDropped(t *testing.T) {
+	doc := "ups: {}\n\nhttp:\n  - name: a\n    url: \"https://a.example.org/\"\n    status: [200]\n"
+	_, errs := config.Parse([]byte(doc), "h.yaml")
+	if len(errs) != 1 {
+		t.Fatalf("errs = %+v", errs)
+	}
+	if want := "line 4: invalid array: want 2 elements but got 1"; errs[0].Reason != want {
+		t.Errorf("reason = %q, want %q", errs[0].Reason, want)
 	}
 }
 
